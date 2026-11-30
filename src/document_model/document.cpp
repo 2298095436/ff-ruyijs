@@ -13,6 +13,7 @@
 #include "runtime/page_helpers.h"
 #include "js/PropertyAndElement.h"
 #include "js/Realm.h"
+#include "js/Wrapper.h"
 namespace ruyijs::document_model {
 enum Field { Root, Head, Body, Ready, URL, Location, View, ContentType, Encoding,
               Active, Hidden, Visibility, Script, Title, Doctype };
@@ -44,6 +45,28 @@ static const char* FieldName(Field field) {
 static bool Get(JSContext* cx, unsigned argc, JS::Value* vp) {
   auto args = JS::CallArgsFromVp(argc, vp);
   const auto field = Field(FunctionSlot(args));
+  if (field == Script) {
+    // A borrowed getter brands the receiver, not the getter's realm. Page
+    // instrumentation calls the top Document getter on same-origin iframe
+    // documents (and vice versa). Read the receiver's own current-script
+    // state, then wrap its real script node into the caller's realm.
+    JS::RootedObject object(cx, args.thisv().isObject()
+        ? js::CheckedUnwrapStatic(&args.thisv().toObject()) : nullptr);
+    Wrapper* entry = DocumentReceiver(cx, object, &args);
+    if (!entry) return false;
+    State& owner = *entry->owner;
+    JS::RootedValue result(cx);
+    {
+      JSAutoRealm realm(cx, owner.page);
+      DocumentSnapshot snapshot;
+      owner.Observe("Document", "currentScript", int(ApiAccess::Read));
+      if (!owner.Check(owner.model.InspectDocument(entry->key, &snapshot)) ||
+          !owner.Wrap(snapshot.current_script, &result)) return false;
+    }
+    if (!JS_WrapValue(cx, &result)) return false;
+    args.rval().set(result);
+    return true;
+  }
   if (field == Title) {
     Wrapper* entry = NodeReceiver(cx, args.thisv(), NodeKind::Document);
     if (!entry) return false;
@@ -78,7 +101,6 @@ static bool Get(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (field == Head) return state.Wrap(value.head, args.rval());
   if (field == Body) return state.Wrap(value.body, args.rval());
   if (field == Active) return focus_detail::ActiveInScope(state, entry->key, args.rval());
-  if (field == Script) return state.Wrap(value.current_script, args.rval());
   if (field == Hidden) {
     args.rval().setBoolean(value.hidden);
     return true;
