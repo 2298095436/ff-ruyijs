@@ -132,15 +132,22 @@ def post():
             ctx.eval("document.querySelector('#arr').value='CCC';void 0")
             ctx.eval("document.querySelector('#f').requestSubmit(document.querySelector('#submit'));void 0")
             stop = time.monotonic()+10
-            while not received and time.monotonic() < stop:
+            while time.monotonic() < stop:
                 ctx.advance(20, max_tasks=1000, max_wall_ms=1000)
+                if received and ctx.eval("document.title === 'received'"):
+                    break
             assert received == [dict(departure=['AAA'], arrival=['CCC'], children=['0'], year=['2026'],
                                      **{'continue': ['yes']})], received
+            assert ctx.eval('location.href') == base+'/submit'
+            assert ctx.eval('document.title') == 'received'
+            posts = [row for row in ctx.net_log() if row['method'] == 'POST']
+            assert len(posts) == 1 and posts[0]['status'] == 200, posts
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
-    return dict(passed=True, loopbackPosts=len(received), fields=received[0])
+    return dict(passed=True, loopbackPosts=len(received), fields=received[0],
+                responseCommitted=True, duplicatePosts=0)
 
 
 def main():

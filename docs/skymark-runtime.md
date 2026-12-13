@@ -31,3 +31,11 @@ The build changes ordinary DOM and CSS behavior. Successful compilation and
 local form checks establish runtime compatibility for those cases. They do
 not establish successful airline booking, challenge completion, payment or
 cancellation, and do not explain a target site's HTTP 403 response.
+
+Response diagnostics keep independent bounded budgets for resource replies
+(64), successful submissions (16), and HTTP errors (16). A resource-heavy page
+therefore cannot exhaust the evidence space needed by its later form reply.
+The existing opt-in directory and URL filter still apply. Captures redact
+cookie and authorization response headers and never cause another request.
+The form regression waits for the response document to commit, and verifies
+that its one submission generated exactly one POST.

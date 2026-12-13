@@ -35,9 +35,16 @@ void CaptureHttpResponse(const std::string& method, const std::string& url,
   try {
     const auto directory = std::filesystem::u8path(configured);
     if (!std::filesystem::is_directory(directory)) return;
-    static std::atomic<unsigned> sequence{0};
+    // Loading a resource-heavy page must not consume the space needed for
+    // its later form response or an error. Keep all three groups bounded.
+    static std::atomic<unsigned> responses{0}, submissions{0}, errors{0}, sequence{0};
+    const bool error = response.status >= 400;
+    const bool submission = method == "POST" || method == "PUT" ||
+        method == "PATCH" || method == "DELETE";
+    auto& budget = error ? errors : submission ? submissions : responses;
+    const unsigned limit = error || submission ? 16 : 64;
+    if (budget.fetch_add(1) >= limit) return;  // At most 12 MiB per process.
     const unsigned index = sequence.fetch_add(1);
-    if (index >= 64) return;  // At most 8 MiB of bodies per process.
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto prefix = directory / ("response-" + std::to_string(index) + "-" + std::to_string(tick));
     const size_t captured = std::min<size_t>(response.body.size(), 128 * 1024);
@@ -51,7 +58,9 @@ void CaptureHttpResponse(const std::string& method, const std::string& url,
     if (!metadata) return;
     metadata << "{\"status\":" << response.status << ",\"method\":" << Json(method)
              << ",\"url\":" << Json(url) << ",\"bodyBytes\":" << response.body.size()
-             << ",\"capturedBytes\":" << captured << ",\"headers\":[";
+             << ",\"capturedBytes\":" << captured << ",\"captureKind\":"
+             << Json(error ? "error" : submission ? "submission" : "response")
+             << ",\"headers\":[";
     bool first = true;
     for (const auto& [name, value] : response.headers) {
       std::string lower = name;

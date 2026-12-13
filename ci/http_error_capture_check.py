@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 
 from ruyijs import Context
 
@@ -21,6 +22,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         Handler.count += 1
         self.send_response(200 if self.path == '/ok' else 403)
+        self.send_header('Content-Type', 'text/html')
+        self.send_header('Set-Cookie', 'test_secret=do-not-capture')
+        self.send_header('Content-Length', str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        Handler.count += 1
+        self.send_response(200 if self.path == '/submitted' else 403)
         self.send_header('Content-Type', 'text/html')
         self.send_header('Set-Cookie', 'test_secret=do-not-capture')
         self.send_header('Content-Length', str(len(BODY)))
@@ -76,6 +87,37 @@ def main():
             assert all(name.lower() != 'set-cookie' for name, _ in selected[0]['headers'])
             assert Handler.count == 5, Handler.count
             print('ok successful response capture requires a URL filter and sends no extra requests', flush=True)
+            priority = folder / 'priority'
+            priority.mkdir()
+            os.environ['RUYIJS_HTTP_ERROR_DIR'] = str(priority)
+            os.environ['RUYIJS_HTTP_CAPTURE_DIR'] = str(priority)
+            os.environ['RUYIJS_HTTP_CAPTURE_URL'] = base
+            with Context(timeout=15, http_timeout=5) as ctx:
+                ctx.configure_clock('system')
+                ctx.load_page(base + '/', '<!doctype html><title>capture budget</title>')
+                ctx.eval('''globalThis.captureResult = null;
+                    (async () => {
+                        for (let i = 0; i < 64; ++i) await (await fetch('/ok')).text();
+                        const submitted = await fetch('/submitted', {method:'POST', body:'field=value'});
+                        const denied = await fetch('/denied', {method:'POST', body:'field=value'});
+                        captureResult = {submitted:submitted.status, denied:denied.status};
+                    })().catch(error => {captureResult={error:String(error)}}); void 0''')
+                stop = time.monotonic() + 15
+                while ctx.eval('captureResult') is None and time.monotonic() < stop:
+                    ctx.advance(10, max_tasks=1000, max_wall_ms=1000)
+                assert ctx.eval('captureResult') == dict(submitted=200, denied=403)
+            records = [json.loads(path.read_text()) for path in priority.glob('*.json')]
+            submissions = [record for record in records if record['method'] == 'POST']
+            assert sorted((record['status'], record.get('captureKind')) for record in submissions) == [
+                (200, 'submission'), (403, 'error')], submissions
+            assert len(records) == 66, len(records)
+            assert Handler.count == 71, Handler.count
+            for path in priority.glob('*.json'):
+                metadata = json.loads(path.read_text())
+                assert path.with_suffix('.body').read_bytes() == BODY
+                assert all(name.lower() != 'set-cookie' for name, _ in metadata['headers'])
+            print('ok successful submissions and errors remain captured after 64 resource replies', flush=True)
+            print('ok capture budgets preserve exact server counts and redact cookie headers', flush=True)
     finally:
         for name, value in previous.items():
             if value is None:
