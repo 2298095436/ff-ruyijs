@@ -39,3 +39,10 @@ The existing opt-in directory and URL filter still apply. Captures redact
 cookie and authorization response headers and never cause another request.
 The form regression waits for the response document to commit, and verifies
 that its one submission generated exactly one POST.
+
+Dynamic classic scripts explicitly assigned `async=false` retain their
+insertion order while their fetches proceed concurrently. Default async
+scripts keep completion order. An earlier load error releases the next
+ordered script; a new document clears the old document's pending sequence.
+`ci/dynamic_script_order_check.py` verifies these rules using synthetic local
+dependencies without using third-party application or security scripts.

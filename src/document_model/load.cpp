@@ -64,6 +64,11 @@ bool Realm::ScriptAttribute(JS::HandleObject script, const char16_t* name, JS::M
   return entry && state.Check(state.model.GetAttribute(entry->key, name, &value)) &&
          Value(state.cx, value, result);
 }
+bool Realm::ScriptAsync(JS::HandleObject script, bool* result) {
+  State& state = *state_;
+  Wrapper* entry = Script(state, script);
+  return entry && state.Check(state.model.ScriptAsync(entry->key, result));
+}
 bool Realm::Attribute(JS::HandleObject element, const char16_t* name, JS::MutableHandleValue result) {
   State& state = *state_;
   Wrapper* entry = element ? state.Find(element) : nullptr;

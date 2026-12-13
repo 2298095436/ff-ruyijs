@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 #include "js/RootingAPI.h"
+#include "js/GCVector.h"
 #include "runtime/page_helpers.h"
 #include "interaction/realm.h"
 #include "browser_environment/environment.h"
@@ -69,6 +70,9 @@ struct BrowsingContext {
   JS::PersistentRootedObject page;
   // The current PageLoad operation itself; no copy of Document readyState.
   JS::PersistentRootedObject loadCompletion;
+  // Ordered dynamic classic script tasks for this document. The elements
+  // retain their original source and async state in the Document Model.
+  JS::PersistentRootedObjectVector orderedDynamicScripts;
   // Script text the current document has compiled in full (PageLoad::ClaimFullParse);
   // a new document in this context starts again at 0.
   size_t parseBudget = 0;

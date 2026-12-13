@@ -3,7 +3,8 @@
 // (one speculative request on the Context's asynchronous transport, the same
 // table parser scripts use) and delivered by a task once its response arrived,
 // so the inserting script and other fetches are not held for the network, as
-// in Firefox. Delivery order is completion order (force-async scripts). A
+// in Firefox. Force-async scripts use completion order; async=false classic
+// scripts execute in insertion order within their original document. A
 // frame's fetch runs on its own request context's source. With an enforced CSP
 // the original synchronous preparation is kept unchanged.
 #include "runtime/page_load.h"
@@ -23,7 +24,7 @@
 #include "resource_network/page_http.h"
 namespace ruyijs {
 namespace {
-enum Slot { Page, Script, Code, Filename, Document, Environment, Events, Generation, Loader, Url, Module, Count };
+enum Slot { Page, Script, Code, Filename, Document, Environment, Events, Generation, Loader, Url, Module, Ordered, Count };
 // How long a delivery task waits before looking at its in-flight fetch again.
 constexpr double kFetchPollMs = 2;
 const JSClass kTask={"Script load task",JSCLASS_HAS_RESERVED_SLOTS(Count)};
@@ -48,6 +49,7 @@ bool PageLoad::DocumentStreamPort(void* raw, document_model::Realm& document,
   Owners owners = loader.OwnersOf(*target, target->page);
   if (action == document_model::DocumentStreamAction::Open) {
     target->loadCompletion = nullptr;
+    target->orderedDynamicScripts.clear();
     // Opening the initial same-origin blank frame from its creator gives the
     // written document the creator's URL, so relative scripts use that origin.
     JS::RootedValue href(cx);
@@ -148,6 +150,21 @@ bool PageLoad::Dynamic(Owners& owners,JS::HandleObject script,bool external) {
   JS::SetReservedSlot(data,Generation,JS::DoubleValue(owners.document.ScriptGeneration()));
   JS::SetReservedSlot(data,Loader,JS::PrivateValue(this));
   JS::SetReservedSlot(data,Module,JS::BooleanValue(module));
+  bool ordered=false;
+  BrowsingContext* document=Find(owners.document);
+  if(external&&document){
+    bool async=true;
+    JS::RootedValue type(cx);
+    std::string kind;
+    if(!owners.document.ScriptAsync(script,&async)||
+       !owners.document.ScriptAttribute(script,u"type",&type))return false;
+    if(type.isString()){
+      JS::RootedString text(cx,type.toString());
+      if(!ToUTF8(cx,text,&kind))return false;
+    }
+    ordered=!async&&ruyijs::domain::document_model::script_classic<char>(kind);
+  }
+  JS::SetReservedSlot(data,Ordered,JS::BooleanValue(ordered));
   // The task polls its preload by key; Source takes it by the same key.
   const std::string polled=PreloadKey(owners.resources,url);
   JS::RootedString pending(cx,JS_NewStringCopyN(cx,polled.data(),polled.size()));
@@ -155,7 +172,10 @@ bool PageLoad::Dynamic(Owners& owners,JS::HandleObject script,bool external) {
   JS::SetReservedSlot(data,Url,background?JS::StringValue(pending):JS::NullValue());
   JS::RootedObject callback(cx,JS_GetFunctionObject(fn));
   js::SetFunctionNativeReserved(callback,0,JS::ObjectValue(*data));
-  return scheduling_.PostTask(callback);
+  if(ordered&&!document->orderedDynamicScripts.append(data))return false;
+  if(scheduling_.PostTask(callback))return true;
+  if(ordered)document->orderedDynamicScripts.popBack();
+  return false;
 }
 bool PageLoad::DeliverDynamic(JSContext* cx,unsigned argc,JS::Value* vp) {
   auto args=JS::CallArgsFromVp(argc,vp);
@@ -175,6 +195,12 @@ bool PageLoad::DeliverDynamic(JSContext* cx,unsigned argc,JS::Value* vp) {
   if(!target||target->page.get()!=page.get()||loader.scheduling_.Retired(page))return true;
   auto& document=*target->document;
   if(document.ScriptGeneration()!=uint64_t(JS::GetReservedSlot(data,Generation).toNumber()))return true;
+  const bool ordered=JS::GetReservedSlot(data,Ordered).toBoolean();
+  auto& queue=target->orderedDynamicScripts;
+  if(ordered){
+    if(queue.empty())return true;
+    if(queue[0]!=data)return loader.scheduling_.PostDelayedTask(self,kFetchPollMs);
+  }
   auto& environment=*target->environment;
   auto& events=*target->interaction;
   JSAutoRealm realm(cx,page);
@@ -187,24 +213,30 @@ bool PageLoad::DeliverDynamic(JSContext* cx,unsigned argc,JS::Value* vp) {
     JS::RootedString text(cx,url.toString());
     if(!ToUTF8(cx,text,&reference))return false;
     if(loader.PreloadPending(reference))return loader.scheduling_.PostDelayedTask(self,kFetchPollMs);
+  }
+  const auto finish=[&](bool ok){
+    if(ordered&&!queue.empty()&&queue[0]==data)queue.erase(queue.begin());
+    return ok;
+  };
+  if(url.isString()){
     JS::RootedValue href(cx);
-    if(!environment.URL(&href)||!href.isString())return false;
+    if(!environment.URL(&href)||!href.isString())return finish(false);
     JS::RootedString baseValue(cx,href.toString()),code(cx);
     std::string base,filename;bool defer=false,failed=false,module=false;
-    if(!ToUTF8(cx,baseValue,&base)||!loader.Source(owners,script,base,&code,&filename,&defer,&failed,&module))return false;
-    if(!code)return !failed||events.Fire(script,"error",false,false);
+    if(!ToUTF8(cx,baseValue,&base)||!loader.Source(owners,script,base,&code,&filename,&defer,&failed,&module))return finish(false);
+    if(!code)return finish(!failed||events.Fire(script,"error",false,false));
     uint32_t count=0;
-    return (module ? loader.ExecuteModule(owners,script,code,filename,&count)
-                   : loader.Execute(owners,script,code,filename,&count,2))&&events.Fire(script,"load",false,false);
+    return finish((module ? loader.ExecuteModule(owners,script,code,filename,&count)
+                   : loader.Execute(owners,script,code,filename,&count,2))&&events.Fire(script,"load",false,false));
   }
   JS::RootedValue value(cx,JS::GetReservedSlot(data,Code));
-  if(!value.isString())return events.Fire(script,"error",false,false);
+  if(!value.isString())return finish(events.Fire(script,"error",false,false));
   JS::RootedString code(cx,value.toString()),name(cx,JS::GetReservedSlot(data,Filename).toString());
   std::string filename;uint32_t count=0;
   const bool module=JS::GetReservedSlot(data,Module).toBoolean();
-  return ToUTF8(cx,name,&filename)&&(module ? loader.ExecuteModule(owners,script,code,filename,&count)
+  return finish(ToUTF8(cx,name,&filename)&&(module ? loader.ExecuteModule(owners,script,code,filename,&count)
       : loader.Execute(owners,script,code,filename,&count,2))&&
-      events.Fire(script,"load",false,false);
+      events.Fire(script,"load",false,false));
 }
 bool PageLoad::DynamicPreloadUrl(Owners& owners,JS::HandleObject script,const std::string& base,std::string* url){
   BrowsingContext* context=Find(owners.document);

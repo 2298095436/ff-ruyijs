@@ -284,6 +284,7 @@ class Realm final {
   bool SetCurrentScript(JS::HandleObject script);  // null clears
   // Attribute value or null; inline source is the element's text content.
   bool ScriptAttribute(JS::HandleObject script, const char16_t* name, JS::MutableHandleValue result);
+  bool ScriptAsync(JS::HandleObject script, bool* result);
   // The same attribute read for any node of this realm (null when absent).
   bool Attribute(JS::HandleObject element, const char16_t* name, JS::MutableHandleValue result);
   bool ScriptText(JS::HandleObject script, JS::MutableHandleValue result);

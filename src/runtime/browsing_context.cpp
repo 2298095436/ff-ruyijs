@@ -25,7 +25,7 @@
 
 namespace ruyijs {
 BrowsingContext::BrowsingContext(JSContext* context, JS::HandleObject global)
-    : cx(context), page(context, global), loadCompletion(context) {}
+    : cx(context), page(context, global), loadCompletion(context), orderedDynamicScripts(context) {}
 namespace {
 // Node identity comparison; the document_model state helper is internal.
 bool SameNode(const document_model::NodeKey& a, const document_model::NodeKey& b) {

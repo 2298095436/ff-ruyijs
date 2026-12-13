@@ -441,7 +441,10 @@ bool PageLoad::Produce(Owners& owners, JS::HandleString html, JS::MutableHandleV
   JSContext* cx = owners.cx;
   JS::RootedValue href(cx);
   BrowsingContext* context = Find(owners.document);
-  if (context) context->loadCompletion = nullptr;
+  if (context) {
+    context->loadCompletion = nullptr;
+    context->orderedDynamicScripts.clear();
+  }
   web_security::Realm* security = context ? context->security.get() : nullptr;
   {
     JSAutoRealm realm(cx, owners.page);
