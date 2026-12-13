@@ -39,23 +39,37 @@ bool BoxFlow::TableChildren(size_t index, size_t positioned, unsigned depth, dou
   const std::vector<size_t> groups{index};
   size_t columns = 0;
   std::vector<size_t> order;
+  std::vector<std::vector<size_t>> anonymous_rows;
+  std::vector<size_t> anonymous_cells;
+  const auto finish_anonymous = [&]() {
+    if (anonymous_cells.empty()) return;
+    order.push_back(size_t(-1));
+    anonymous_rows.push_back(std::move(anonymous_cells));
+    anonymous_cells.clear();
+  };
   for (const auto group : groups) {
     for (const auto child : nodes[group].children) {
       const auto& node = nodes[child];
       if (BoxAbsolute(node) || node.style.Slot(BoxKnown::Display) == "none") continue;
       const auto& display = node.style.Slot(BoxKnown::Display);
+      if (display == "table-cell") { anonymous_cells.push_back(child); continue; }
+      if (node.text) continue;
+      finish_anonymous();
       if (display == "table-row") order.push_back(child);
       else if (RowLike(node))
         for (const auto row : node.children)
           if (!BoxAbsolute(nodes[row]) && nodes[row].style.Slot(BoxKnown::Display) == "table-row")
             order.push_back(row);
     }
+    finish_anonymous();
   }
+  size_t anonymous_index = 0;
   for (const auto row : order) {
     TableRow entry;
     entry.node = row;
     size_t column = 0;
-    for (const auto child : nodes[row].children) {
+    const auto& children = row == size_t(-1) ? anonymous_rows[anonymous_index++] : nodes[row].children;
+    for (const auto child : children) {
       const auto& node = nodes[child];
       if (BoxAbsolute(node) || node.style.Slot(BoxKnown::Display) == "none") continue;
       const auto& display = node.style.Slot(BoxKnown::Display);
@@ -116,10 +130,21 @@ bool BoxFlow::TableChildren(size_t index, size_t positioned, unsigned depth, dou
     // The row's content box spans every column between the outer spacings.
     double row_width = 0;
     for (size_t c = 0; c < columns; ++c) row_width += widths[c] + (c ? spacing : 0);
-    if (row.node < forced_width.size()) forced_width[row.node] = row_width;
-    if (!Place(row.node, {content[0] + spacing, y, row_width, BoxAuto()}, false,
-               content[0] + spacing, y, positioned, depth + 1)) return false;
-    const double row_height = boxes[row.node].border[3];
+    double row_height = 0;
+    if (row.node == size_t(-1)) {
+      double cell_x = content[0] + spacing;
+      for (const auto& cell : row.cells) {
+        if (!Place(cell.node, {cell_x, y, row_width, BoxAuto()}, false,
+                   cell_x, y, positioned, depth + 1)) return false;
+        row_height = std::max(row_height, boxes[cell.node].border[3]);
+        cell_x += boxes[cell.node].border[2] + spacing;
+      }
+    } else {
+      if (row.node < forced_width.size()) forced_width[row.node] = row_width;
+      if (!Place(row.node, {content[0] + spacing, y, row_width, BoxAuto()}, false,
+                 content[0] + spacing, y, positioned, depth + 1)) return false;
+      row_height = boxes[row.node].border[3];
+    }
     // Cells stretch to their row's height.
     for (const auto& cell : row.cells) {
       auto& box = boxes[cell.node];

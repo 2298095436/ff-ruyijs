@@ -547,6 +547,10 @@ public:
         std::map<std::string, Candidate> winners;
         uint64_t order = 0;
         std::string display = user_agent_display(element.tag);
+        const auto input_type = element.attributes.find("type");
+        const bool hidden_input = element.html && detail::LowerAscii(element.tag) == "input" &&
+            input_type != element.attributes.end() && detail::LowerAscii(input_type->second) == "hidden";
+        if (hidden_input) display = "none";
         if (!display.empty()) {
             Candidate candidate;
             candidate.value = display;
@@ -756,6 +760,9 @@ public:
         Blockify(result, has_parent ? &parent_style : nullptr);
         CssComputeBox(result, result.root_font_size);
         CssComputeOverflow(result);
+        // Hidden inputs have no rendered box, even when an author rule gives
+        // every input a display value (HTML's hidden-state rendering rule).
+        if (hidden_input) result.set_property("display", "none", true);
         if (element.key) {
             auto stored = std::make_shared<const StyleDeclaration>(std::move(result));
             return *shared.computed.emplace(identity, std::move(stored)).first->second;

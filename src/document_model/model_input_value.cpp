@@ -2,6 +2,7 @@
 // editing, validation and form submission. Default-mode writes remain attributes.
 #include "document_model/model_internal.h"
 #include "domain/document_model/input_radio_membership.h"
+#include "domain/document_model/select_state.h"
 
 namespace ruyijs::document_model {
 Status Model::SetInputValue(NodeKey key, DomStringView value) noexcept {
@@ -61,6 +62,7 @@ Status Model::ResetInputValues(NodeKey form) noexcept {
     const auto nodes = domain::form_nodes(doc, form.node);
     for (const auto id : nodes) {
       auto* e = doc.get_element(id);
+      if (domain::form_tag(doc, id, u"select")) domain::select_reset(doc, id);
       if (!domain::input_element(e)) continue;
       e->input_current_value().reset();
       auto& check = e->input_check_state();

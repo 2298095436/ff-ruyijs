@@ -1,12 +1,37 @@
 #include "document_model/model_internal.h"
 #include "domain/document_model/select_values.h"
+#include "domain/document_model/select_state.h"
 
 namespace ruyijs::document_model {
 Status Model::OptionSelected(NodeKey key, bool* out) const noexcept {
-  return Protect([&] { *out = State().element(key).option_selected(); });
+  return Protect([&] {
+    const auto& doc = State().owner(key);
+    const auto owner = domain::option_select_owner(doc, key.node);
+    if (!owner) { *out = State().element(key).option_selected(); return; }
+    const auto selected = domain::select_selected_options(doc, owner);
+    *out = std::find(selected.begin(), selected.end(), key.node) != selected.end();
+  });
 }
 Status Model::SetOptionSelected(NodeKey key, bool value) noexcept {
-  return Protect([&] { State().element(key).set_option_selected(value); });
+  return Protect([&] {
+    domain::select_set_option(State().owner(key), key.node, value);
+    State().TouchStyle(State().IsComposedConnected(key));
+  });
+}
+Status Model::SelectIndex(NodeKey key, int32_t* out) const noexcept {
+  return Protect([&] { *out = domain::select_selected_index(State().owner(key), key.node); });
+}
+Status Model::SetSelectIndex(NodeKey key, int32_t value) noexcept {
+  return Protect([&] {
+    domain::select_set_index(State().owner(key), key.node, value);
+    State().TouchStyle(State().IsComposedConnected(key));
+  });
+}
+Status Model::SetSelectValue(NodeKey key, DomStringView value) noexcept {
+  return Protect([&] {
+    domain::select_set_value(State().owner(key), key.node, value);
+    State().TouchStyle(State().IsComposedConnected(key));
+  });
 }
 Status Model::OptionText(NodeKey key, DomString* out) const noexcept {
   std::optional<DomString> text;

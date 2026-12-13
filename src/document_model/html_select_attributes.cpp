@@ -58,23 +58,8 @@ bool Get(JSContext* cx, unsigned argc, JS::Value* vp) {
       if (!JS_GetProperty(cx, list, "length", &length)) return false;
       const int32_t count = length.isInt32() ? length.toInt32() : 0;
       if (p.kind == Zero) { args.rval().setInt32(count); return true; }
-      std::optional<DomString> multiple;
-      uint32_t size = 0;
-      if (!state.Check(state.model.GetAttribute(entry->key, u"multiple", &multiple)) ||
-          !state.Check(state.model.SelectSize(entry->key, &size))) return false;
-      int32_t chosen = -1, fallback = -1;
-      for (int32_t i = 0; i < count && chosen < 0; ++i) {
-        if (!JS_GetElement(cx, list, i, &item) || !item.isObject()) continue;
-        JS::RootedObject option(cx, &item.toObject());
-        if (!JS_GetProperty(cx, option, "selected", &field)) return false;
-        if (field.isTrue()) { chosen = i; break; }
-        if (fallback < 0) {
-          if (!JS_GetProperty(cx, option, "disabled", &field)) return false;
-          if (!field.isTrue()) fallback = i;
-        }
-      }
-      // Selectedness: a single-line select-one shows its first enabled option.
-      if (chosen < 0 && !multiple && size <= 1) chosen = fallback;
+      int32_t chosen = -1;
+      if (!state.Check(state.model.SelectIndex(entry->key, &chosen))) return false;
       if (p.kind == MinusOne) { args.rval().setInt32(chosen); return true; }
       if (chosen < 0) return Value(cx, DomStringView(), args.rval());
       if (!JS_GetElement(cx, list, chosen, &item) || !item.isObject()) return false;
@@ -138,7 +123,9 @@ bool Set(JSContext* cx, unsigned argc, JS::Value* vp) {
     state.Observe(p.iface, p.name, int(ApiAccess::Write));
     Status status;
     switch (p.kind) {
-      case Zero: case MinusOne: case Empty: break;
+      case Zero: break;
+      case MinusOne: status = state.model.SetSelectIndex(entry->key, index); break;
+      case Empty: status = state.model.SetSelectValue(entry->key, text); break;
       case BoolAttr: status = flag ? state.model.SetAttribute(entry->key, p.attr, u"")
                                   : state.model.RemoveAttribute(entry->key, p.attr); break;
       case Selected: status = state.model.SetOptionSelected(entry->key, flag); break;

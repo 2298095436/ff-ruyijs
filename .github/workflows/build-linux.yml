@@ -159,6 +159,15 @@ jobs:
       - name: Test the installed wheel
         run: ci/linux/build.sh test
 
+      - name: Upload form compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skymark-form-compatibility-linux
+          path: ${{ runner.temp }}/skymark-form-check.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Disk after build
         if: always()
         run: |

@@ -144,6 +144,9 @@ class Element : public Node {
     return selected_override_.value_or(get_attribute16(u"selected").has_value());
   }
   void set_option_selected(bool value) noexcept { selected_override_ = value; }
+  void reset_option_selected() noexcept { selected_override_.reset(); }
+  bool select_explicitly_empty() const noexcept { return select_explicitly_empty_; }
+  void set_select_explicitly_empty(bool value) noexcept { select_explicitly_empty_ = value; }
   InputCheckState& input_check_state() noexcept { return input_check_; }
   const InputCheckState& input_check_state() const noexcept { return input_check_; }
   std::optional<DomString>& input_current_value() noexcept { return input_value_; }
@@ -230,6 +233,7 @@ class Element : public Node {
   std::vector<Attribute> attributes_;
   uint64_t attribute_names_revision_ = 1;
   std::optional<bool> selected_override_;
+  bool select_explicitly_empty_ = false;
   InputCheckState input_check_;
   std::optional<DomString> input_value_;
   TextControlSelection input_selection_;

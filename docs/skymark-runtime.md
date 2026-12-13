@@ -1,0 +1,33 @@
+# Skymark form compatibility build
+
+This branch starts from the accepted 0.4.5 source commit
+`2da6626c1ca0c07310ada4abfb90ede398295f5f`. It keeps that package version and
+the existing Python API. Identify a custom build by its full Git commit and
+the SHA-256 of the installed `dist/js`, rather than by `0.4.5` alone.
+
+The changes address browser behavior used by ordinary reservation forms:
+
+- Default single-select options, `value`, `selectedIndex`, option selectedness,
+  form reset, FormData and native submission use the same selection rules.
+- Hidden inputs have no rendered box, so libraries that use dimensions and
+  client rectangles to distinguish hidden fields can find them correctly.
+- CSS tables can lay out consecutive direct table-cell children using an
+  anonymous row, including the select controls inside those cells.
+
+`ci/skymark_form_check.py` uses synthetic documents and a local HTTP server.
+It verifies the actual submitted fields, disabled groups, multiple selections,
+reset, changed options, hidden-field geometry and anonymous table rows. It
+does not access the airline or contain cookies, credentials or security code.
+The Linux build runs it against the installed wheel, together with the existing
+runtime checks, and uploads `skymark-form-compatibility-linux` evidence.
+
+Build this branch with the existing **Build (Linux)** workflow. Download both
+the `ruyijs-linux` wheel and `skymark-form-compatibility-linux` artifacts from
+the same run and record the run ID and full commit. Install the wheel in a
+separate environment and verify the installed shell hash before invoking
+`Context`; keep the accepted easyJet and global skill installations separate.
+
+The build changes ordinary DOM and CSS behavior. Successful compilation and
+local form checks establish runtime compatibility for those cases. They do
+not establish successful airline booking, challenge completion, payment or
+cancellation, and do not explain a target site's HTTP 403 response.

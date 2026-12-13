@@ -1,6 +1,7 @@
 #pragma once
 #include "domain/document_model/form_tree.h"
 #include "domain/document_model/textarea_values.h"
+#include "domain/document_model/select_state.h"
 
 namespace ruyijs::domain::document_model {
 struct FormEntry { DomString name, value; bool empty_file = false; };
@@ -58,13 +59,9 @@ inline std::vector<FormEntry> form_entries(const DocumentAggregate& doc, NodeId 
       out.push_back({name, value, type == u"file"});
     } else if (tag == u"textarea") out.push_back({name, textarea_value(doc, e)});
     else if (tag == u"select") {
-      for (auto option : doc.descendants(id)) {
-        if (!form_tag(doc, option, u"option")) continue;
-        const auto& o = *doc.get_element(option);
-        if (!o.option_selected() || o.get_attribute16(u"disabled")) continue;
-        auto* group = doc.get_element(o.parent_id());
-        if (group && form_tag(doc, group->id(), u"optgroup") && group->get_attribute16(u"disabled")) continue;
-        out.push_back({name, o.get_attribute16(u"value").value_or(doc.text_content16(option))});
+      for (auto option : select_selected_options(doc, id)) {
+        if (select_option_disabled(doc, option)) continue;
+        out.push_back({name, select_option_value(doc, option)});
       }
     }
     if (tag == u"textarea" || (tag == u"input" && (input_type(e) == u"text" || input_type(e) == u"search"))) {
