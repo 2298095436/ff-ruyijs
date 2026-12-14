@@ -148,6 +148,7 @@ case "$step" in
     "${clean[@]}" "$venv/bin/python" "$root/ci/pointer_gc_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/form_collection_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/skymark_form_check.py" --output "$RUNNER_TEMP/skymark-form-check.json"
+    "${clean[@]}" "$venv/bin/python" "$root/ci/document_generation_check.py" --output "$RUNNER_TEMP/document-generation-check.json"
     "${clean[@]}" "$venv/bin/python" "$root/ci/input_selection_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/mouse_which_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/wall_budget_check.py"

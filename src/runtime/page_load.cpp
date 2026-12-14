@@ -466,6 +466,7 @@ bool PageLoad::Produce(Owners& owners, JS::HandleString html, JS::MutableHandleV
     JS::RootedObject closeManager(cx);
     if (!owners.events.PrepareCloseWatcherDocument(&closeManager)) return false;
     if (!owners.document.BeginLoad(source)) return false;
+    if (top_.IsActive(owners.document)) ++documentGeneration_;
     owners.events.CommitCloseWatcherDocument(closeManager);
     owners.environment.ResetActivation();
     // Each parser generation gets its own URL-keyed module map. Retain the

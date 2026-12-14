@@ -445,13 +445,27 @@ class Context(EnvironmentControl, SchedulingControl, RandomControl, ResourceCont
         with self._lock:
             return self._request("document_start", source=source)
 
+    def document_generation(self):
+        """Return this Context's top-level load counter without advancing time.
+
+        Starts at zero. A host load or a committed top-level navigation
+        increments it when the new document begins parsing, even for the
+        same URL or an HTTP error page. A frame, a fragment change, or a
+        no-content response does not. This is not a readiness or success
+        signal: check the response and expected document content separately.
+        """
+        self._callbacks.guard()
+        with self._lock:
+            return self._request("document_generation")
+
     def navigate(self, url):
         """Start a top-level navigation the browser itself makes (address bar).
 
         The request has no Referer, Sec-Fetch-Site "none" and Sec-Fetch-User
         "?1"; a later location.reload() of that document is made the same way.
-        The navigation runs on the event loop: advance() lets it fetch and
-        commit. Returns {"url"}.
+        This host operation fetches and commits inline. In-page navigations
+        such as form submissions need advance() for the request and later
+        commit. Returns {"url"}; that does not imply application success.
         """
         if not isinstance(url, str):
             raise TypeError("url must be a string")

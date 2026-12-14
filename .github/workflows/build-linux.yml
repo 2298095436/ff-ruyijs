@@ -166,6 +166,7 @@ jobs:
           name: skymark-form-compatibility-linux
           path: |
             ${{ runner.temp }}/skymark-form-check.json
+            ${{ runner.temp }}/document-generation-check.json
             ${{ runner.temp }}/dynamic-script-order-check.json
           if-no-files-found: ignore
           retention-days: 14

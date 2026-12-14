@@ -131,6 +131,8 @@ bool Serve(JSContext* cx, TopLevel& top,
     } else if (success && operation == "crypto_replay_status") {
       success = pages.CryptoStatus(&value);
       if (!success && !Failure(cx, &value)) return false;
+    } else if (success && operation == "document_generation") {
+      value.setNumber(double(pages.DocumentGeneration()));
     } else if (success && operation == "document_start") {
       success = pages.DocumentStartRequest(request, &value);
       if (!success && !Failure(cx, &value)) return false;

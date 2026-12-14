@@ -46,3 +46,17 @@ scripts keep completion order. An earlier load error releases the next
 ordered script; a new document clears the old document's pending sequence.
 `ci/dynamic_script_order_check.py` verifies these rules using synthetic local
 dependencies without using third-party application or security scripts.
+
+## Distinguishing a response from a new document
+
+Read `before = ctx.document_generation()` before an in-page navigation.
+While advancing the event loop, a completed network log entry can refer to
+a document that is not yet visible. A changed generation means a new top-level
+document has started parsing. Check the response status, destination and
+required controls before accepting it. Never resubmit a form to poll its state.
+
+The read-only counter starts at zero in each Context. Host loads count, even
+for the same address. Child frames, fragment changes and responses without a
+document (204, 205) do not count. Error documents count but are not successes.
+`ci/document_generation_check.py` tests these distinctions on localhost, with
+identical titles and URLs on both sides of the submission.
