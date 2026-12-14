@@ -81,6 +81,8 @@ class BuildPython(build_py):
         examples = Path(self.build_lib) / "ruyijs/examples"
         if examples.exists():
             shutil.rmtree(examples)
+        if os.environ.get("RUYIJS_RUNTIME_ONLY") == "1":
+            return
         shutil.copytree(Path(__file__).resolve().parent / "examples", examples, ignore=EXAMPLES_EXCLUDED)
         registry = Path(__file__).resolve().parent / "python/ruyijs/examples"
         shutil.copytree(registry, examples, dirs_exist_ok=True, ignore=EXAMPLES_EXCLUDED)

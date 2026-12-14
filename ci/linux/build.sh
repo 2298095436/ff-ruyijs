@@ -86,6 +86,10 @@ case "$step" in
     cd "$RUNNER_TEMP"
     clean=(env -u PYTHONPATH -u RUYIJS_SHELL -u LD_LIBRARY_PATH)
     runtime="$("${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.get_runtime_path())")"
+    {
+      (cd "$root" && sha256sum dist/js wheelhouse/*.whl)
+      (cd "$runtime/.." && sha256sum _runtime/dist/js)
+    } > "$RUNNER_TEMP/runtime-sha256.txt"
     "${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.__version__, '$runtime')"
     "${clean[@]}" "$runtime/vendor/necko-derived/python/bin/python3" -c \
       "import sys, ssl, necko, ruyijs_necko; print('helper', sys.version.split()[0], ssl.OPENSSL_VERSION)"
@@ -149,6 +153,7 @@ case "$step" in
     "${clean[@]}" "$venv/bin/python" "$root/ci/form_collection_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/skymark_form_check.py" --output "$RUNNER_TEMP/skymark-form-check.json"
     "${clean[@]}" "$venv/bin/python" "$root/ci/document_generation_check.py" --output "$RUNNER_TEMP/document-generation-check.json"
+    "${clean[@]}" "$venv/bin/python" "$root/ci/ordinary_workflow_check.py" --output "$RUNNER_TEMP/ordinary-workflow-check.json"
     "${clean[@]}" "$venv/bin/python" "$root/ci/input_selection_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/mouse_which_check.py"
     "${clean[@]}" "$venv/bin/python" "$root/ci/wall_budget_check.py"

@@ -43,7 +43,7 @@ jobs:
             /opt/hostedtoolcache/CodeQL
           df -h "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Fetch Firefox (the submodule commit only)
         id: firefox
@@ -61,12 +61,12 @@ jobs:
 
       # build_necko_linux.py runs on, and the wheel bundles, Python 3.14. The
       # SpiderMonkey configure and the wheel test use the distribution 3.12.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
       - name: Restore cbindgen
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cbindgen
           key: cbindgen-0.29.4-linux
@@ -85,7 +85,7 @@ jobs:
 
       - name: Restore native compiler cache
         id: native-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
           key: native-linux-${{ steps.firefox.outputs.sha }}-${{ github.sha }}
@@ -103,7 +103,7 @@ jobs:
       # rebuild everything, every source being newer than its object.
       - name: Restore SpiderMonkey build
         id: donor
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: obj/js-linux
           key: firefox-js-linux-${{ steps.firefox.outputs.sha }}-${{ steps.donor-config.outputs.hash }}
@@ -114,7 +114,7 @@ jobs:
 
       - name: Save SpiderMonkey build
         if: steps.donor.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: obj/js-linux
           key: ${{ steps.donor.outputs.cache-primary-key }}
@@ -123,7 +123,7 @@ jobs:
         run: ci/linux/build.sh shell
 
       - name: Upload compiled native runtime
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ruyijs-linux-native
           path: |
@@ -134,7 +134,7 @@ jobs:
 
       - name: Restore NSS and Neqo builds
         id: necko
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/necko
@@ -146,7 +146,7 @@ jobs:
 
       - name: Save NSS and Neqo builds
         if: steps.necko.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/necko
@@ -154,6 +154,8 @@ jobs:
           key: ${{ steps.necko.outputs.cache-primary-key }}
 
       - name: Build the wheel
+        env:
+          RUYIJS_RUNTIME_ONLY: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'fix/skymark-') && '1' || '0' }}
         run: ci/linux/build.sh wheel
 
       - name: Test the installed wheel
@@ -161,13 +163,15 @@ jobs:
 
       - name: Upload form compatibility evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skymark-form-compatibility-linux
           path: |
             ${{ runner.temp }}/skymark-form-check.json
             ${{ runner.temp }}/document-generation-check.json
             ${{ runner.temp }}/dynamic-script-order-check.json
+            ${{ runner.temp }}/ordinary-workflow-check.json
+            ${{ runner.temp }}/runtime-sha256.txt
           if-no-files-found: ignore
           retention-days: 14
 
@@ -179,7 +183,7 @@ jobs:
 
       - name: Save native compiler cache
         if: always() && steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
@@ -189,17 +193,16 @@ jobs:
         run: ccache --show-stats || true
 
       - name: Upload the wheel
-        if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ruyijs-linux
           path: wheelhouse/*.whl
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ruyijs-linux-logs
           path: |

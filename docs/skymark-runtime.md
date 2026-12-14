@@ -60,3 +60,14 @@ for the same address. Child frames, fragment changes and responses without a
 document (204, 205) do not count. Error documents count but are not successes.
 `ci/document_generation_check.py` tests these distinctions on localhost, with
 identical titles and URLs on both sides of the submission.
+
+For a manual Linux build on a `fix/skymark-*` branch the wheel omits the
+unrelated site examples. Ordinary release builds retain them. The workflow
+tests the installed package with a seven-step local fixture, a 403 rejection
+and a 200 interstitial lacking result controls. Both negative cases must stop
+after one POST. No live site, account or payment is used.
+
+The evidence artifact includes `ordinary-workflow-check.json` and
+`runtime-sha256.txt`. Compare the installed executable to `_runtime/dist/js`
+in that manifest. The earlier `dist/js` value is for the native artifact before
+debug stripping and RUNPATH relocation by `tools/bundle_linux.py`.
