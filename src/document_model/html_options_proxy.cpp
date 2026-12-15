@@ -11,7 +11,7 @@
 
 namespace ruyijs::document_model {
 namespace {
-char family;
+char optionsFamily;
 constexpr size_t kOptionsViewSlot = 3;
 JSObject* Target(JSObject* object) { return &js::GetProxyPrivate(object).toObject(); }
 
@@ -23,7 +23,7 @@ bool Write(JSContext* cx, JS::HandleObject proxy, uint32_t index, JS::HandleValu
 
 class OptionsHandler final : public js::BaseProxyHandler {
  public:
-  constexpr OptionsHandler() : BaseProxyHandler(&family) {}
+  constexpr OptionsHandler() : BaseProxyHandler(&optionsFamily) {}
   bool getOwnPropertyDescriptor(JSContext* cx, JS::HandleObject proxy, JS::HandleId id,
       JS::MutableHandle<mozilla::Maybe<JS::PropertyDescriptor>> desc) const override {
     JS::RootedObject target(cx, Target(proxy));
