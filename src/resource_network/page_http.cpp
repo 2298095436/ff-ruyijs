@@ -294,6 +294,7 @@ void HttpExchange::Complete(HttpResult&& response) {
                        offset(response.connectEndTick)});
   }
   response.finalURL = url_;
+  response.finalMethod = method_;
   response.crossOrigin = crossOriginTainted_;
   response.referrer = referrer_;
   response.redirected = redirects_ != 0;

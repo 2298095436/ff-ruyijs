@@ -14,6 +14,8 @@ struct HttpResult {
   HeaderPairs headers;
   BodyKind kind = BodyKind::Text;
   std::string finalURL;
+  // Method of the final hop, after any redirect rewrote POST to GET.
+  std::string finalMethod;
   // The Referer the final request carried (policy applied); a navigation's
   // document reports it as document.referrer.
   std::string referrer;

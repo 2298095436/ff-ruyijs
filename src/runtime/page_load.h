@@ -173,6 +173,8 @@ class PageLoad final {
     double dns_start = 0, dns_end = 0, connect_start = 0, secure_start = 0, connect_end = 0;
     uint16_t redirects = 0;
     bool browserInitiated = false;
+    bool reloadPost = false;
+    std::string reloadBody, reloadContentType;
   };
   std::unique_ptr<Pending> pending_;
   bool Load(Owners& owners, const std::string& url, JS::HandleString html,

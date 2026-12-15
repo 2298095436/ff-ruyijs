@@ -162,6 +162,11 @@ bool PageLoad::ReportModuleFailure(Owners& owners, JS::HandleObject,
 }
 bool PageLoad::Load(Owners& owners, const std::string& url, JS::HandleString html,
                     JS::MutableHandleValue result, const ReplayScriptOrder* order) {
+  // Host-supplied HTML has no retained POST resource from the old document.
+  BrowsingContext& active = top_.Active();
+  active.reloadPost = false;
+  active.reloadBody.clear();
+  active.reloadContentType.clear();
   // The host request has already appended the URL as a navigation entry. The
   // load path replaces that active entry while it builds the document, so the
   // URL and session history remain owned by Browser Environment.

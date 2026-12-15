@@ -38,7 +38,7 @@
 
 namespace ruyijs {
 namespace {
-enum Slot { Loader, Ticket, Target, Replace, Browser, Count };
+enum Slot { Loader, Ticket, Target, Replace, Browser, Reload, Count };
 const JSClass kNavigationTask = {"Navigation task", JSCLASS_HAS_RESERVED_SLOTS(Count)};
 // The URL a navigation commits: the request URL, or after redirects the final
 // response URL, which inherits the request's fragment when it has none.
@@ -119,6 +119,7 @@ bool PageLoad::RequestNavigation(const std::string& url, bool replace, bool relo
   JS::SetReservedSlot(task, Target, JS::StringValue(target));
   JS::SetReservedSlot(task, Replace, JS::BooleanValue(replace));
   JS::SetReservedSlot(task, Browser, JS::BooleanValue(browser));
+  JS::SetReservedSlot(task, Reload, JS::BooleanValue(reload));
   return Post(cx_, scheduling_, DeliverNavigation, task);
 }
 bool PageLoad::DeliverNavigation(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -130,8 +131,12 @@ bool PageLoad::DeliverNavigation(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (loader.Started(uint64_t(JS::GetReservedSlot(task, Ticket).toNumber()))) return true;
   JS::RootedString target(cx, JS::GetReservedSlot(task, Target).toString());
   std::string url;
+  const BrowsingContext& active = loader.top_.Active();
+  const bool post = JS::GetReservedSlot(task, Reload).toBoolean() && active.reloadPost;
+  const std::string body = post ? active.reloadBody : std::string{};
+  const std::string contentType = post ? active.reloadContentType : std::string{};
   return ToUTF8(cx, target, &url) &&
-         loader.Navigate(url, JS::GetReservedSlot(task, Replace).toBoolean(), "GET", "", "",
+         loader.Navigate(url, JS::GetReservedSlot(task, Replace).toBoolean(), post ? "POST" : "GET", body, contentType,
                          JS::GetReservedSlot(task, Browser).toBoolean());
 }
 bool PageLoad::Navigate(const std::string& url, bool replace, const std::string& method,
@@ -166,6 +171,12 @@ bool PageLoad::Navigate(const std::string& url, bool replace, const std::string&
   const double fetch = Epoch(scheduling_), qpc = QpcMilliseconds();
   resource_network::PerformHttp(network, method, url, headers, requestBody, &pending->http,
                                 resource_network::RedirectMode::Follow, options);
+  const std::string& finalMethod = pending->http.finalMethod.empty() ? method : pending->http.finalMethod;
+  pending->reloadPost = finalMethod == "POST";
+  if (pending->reloadPost) {
+    pending->reloadBody = requestBody;
+    pending->reloadContentType = contentType;
+  }
   const double end = Epoch(scheduling_);
   const auto at = [&](double tick) {
     return tick > 0 ? std::clamp(fetch + tick - qpc, fetch, end) : 0.0;
@@ -233,6 +244,9 @@ bool PageLoad::Commit(uint64_t ticket) {
   BrowsingContext* next = nullptr;
   if (!top_.Advance(&next)) return false;
   next->browserInitiated = response->browserInitiated;
+  next->reloadPost = response->reloadPost;
+  next->reloadBody = std::move(response->reloadBody);
+  next->reloadContentType = std::move(response->reloadContentType);
   JS::RootedObject after(cx_, next->page);
   Owners owners = OwnersOf(*next, after);
   JSAutoRealm realm(cx_, after);

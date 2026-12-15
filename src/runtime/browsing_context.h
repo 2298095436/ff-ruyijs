@@ -1,6 +1,7 @@
 #ifndef RUYIJS_BROWSING_CONTEXT_H
 #define RUYIJS_BROWSING_CONTEXT_H
 #include <memory>
+#include <string>
 #include <vector>
 #include "js/RootingAPI.h"
 #include "js/GCVector.h"
@@ -152,6 +153,10 @@ struct BrowsingContext {
   // (host "navigate", or a reload of such a document); location.reload()
   // repeats it the same way (PageLoad::RequestNavigation).
   bool browserInitiated = false;
+  // The active document's POST resource, used only by an explicit reload.
+  // Ordinary URL assignment and subsequent GET documents never inherit it.
+  bool reloadPost = false;
+  std::string reloadBody, reloadContentType;
   // The top-level document this one replaced (null for the first document and
   // for an iframe). Context-scoped owners are shared from it.
   BrowsingContext* predecessor = nullptr;
