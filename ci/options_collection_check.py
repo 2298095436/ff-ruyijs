@@ -59,6 +59,26 @@ CASES = {
         if (o.selected) return false;
         o.selected=true; o.defaultSelected=true; o.defaultSelected=false;
         return o.selected && Option.length===0 && Object.getPrototypeOf(o)===Option.prototype""",
+    "selectionAfterAdd": """const x=new Option('A');s.add(x);s.selectedIndex=-1;
+        s.add(new Option('B')); if (s.selectedIndex!==0 || s.value!=='A') return false;
+        x.remove();return x.selected && s.value==='B' && s.selectedOptions.length===1""",
+    "selectedBefore": """const x=new Option('A','a',true,true), y=new Option('B','b',false,true);
+        s.add(x);a.add(y,0);return a[0]===y && s.value==='b' && y.selected && !x.selected""",
+    "optionsByName": """const x=new Option('X');x.id='byID';x.setAttribute('name','byName');
+        s.add(x);if (a.byID!==x || a.byName!==x || a.namedItem('byName')!==x) return false;
+        x.id='afterRename';x.setAttribute('name','length');
+        if (a.byID || a.byName || a.afterRename!==x || a.length!==1) return false;
+        x.remove();return a.afterRename===undefined""",
+    "moveExisting": """const x=new Option('x'),y=new Option('y'),z=new Option('z');
+        s.append(x,y,z);a[0]=z;return a.length===2 && a[0]===z && a[1]===y && x.parentNode===null""",
+    "foreignDocument": """const doc=document.implementation.createHTMLDocument('other');
+        const o=doc.createElement('option');o.text='external';a[0]=o;
+        return a[0]===o && o.ownerDocument===document && o.parentNode===s && s.value==='external'""",
+    "indexedDescriptor": """const o=new Option('O');Object.defineProperty(a,'0',{value:o});
+        const d=Object.getOwnPropertyDescriptor(a,'0');
+        return a.length===1 && a[0]===o && d.enumerable && d.writable && d.configurable""",
+    "nonIndex": """a['01']=3; a['-1']=4; a['1.0']=5; a[0]=new Option('a');
+        return a.length===1 && a['01']===3 && a['-1']===4 && a['1.0']===5 && a[0].text==='a'""",
     "position": """const g=document.createElement('optgroup'), x=new Option('X');
         g.appendChild(x); s.add(new Option('A')); s.add(g);
         if (x.index!==1 || a.item(1)!==x) return false;

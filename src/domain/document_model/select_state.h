@@ -56,11 +56,47 @@ inline int32_t select_selected_index(const DocumentAggregate& doc, NodeId id) {
   const auto found = std::find(options.begin(), options.end(), selected.front());
   return found == options.end() ? -1 : int32_t(found - options.begin());
 }
+// Store effective selectedness on the options, including an implicit first
+// choice. A removed node retains that state and a newly inserted selected
+// option takes precedence even if it is inserted before the current one.
+inline void select_children_changed(DocumentAggregate& doc, NodeId parent,
+                                    const std::vector<NodeId>& added) {
+  const auto id = form_tag(doc, parent, u"select") ? parent :
+      (form_tag(doc, parent, u"optgroup") ? option_select_owner(doc, parent) : 0);
+  if (!id) return;
+  auto& select = *doc.get_element(id);
+  if (select.get_attribute16(u"multiple")) return;
+  select.set_select_explicitly_empty(false);
+  NodeId chosen = 0;
+  for (auto node : added) {
+    if (form_tag(doc, node, u"option") && doc.get_element(node)->option_selected()) {
+      chosen = node;
+    } else if (form_tag(doc, node, u"optgroup")) {
+      for (auto option : doc.descendants(node)) {
+        if (form_tag(doc, option, u"option") && option_select_owner(doc, option) == id &&
+            doc.get_element(option)->option_selected()) chosen = option;
+      }
+    }
+  }
+  if (!chosen) {
+    const auto selected = select_selected_options(doc, id);
+    if (selected.empty()) return;
+    chosen = selected.front();
+  }
+  for (auto option : select_options(doc, id)) {
+    auto* element = doc.get_element(option);
+    if (element->option_selected() != (option == chosen))
+      element->adjust_option_selected(option == chosen);
+  }
+}
 inline void select_set_index(DocumentAggregate& doc, NodeId id, int32_t index) {
   const auto options = select_options(doc, id);
   const bool present = index >= 0 && size_t(index) < options.size();
-  for (size_t i = 0; i < options.size(); ++i)
-    doc.get_element(options[i])->set_option_selected(present && i == size_t(index));
+  for (size_t i = 0; i < options.size(); ++i) {
+    auto* option = doc.get_element(options[i]);
+    if (present && i == size_t(index)) option->set_option_selected(true);
+    else option->adjust_option_selected(false);
+  }
   doc.get_element(id)->set_select_explicitly_empty(!present);
 }
 inline void select_set_value(DocumentAggregate& doc, NodeId id, DomStringView value) {
@@ -75,7 +111,7 @@ inline void select_set_option(DocumentAggregate& doc, NodeId id, bool value) {
   if (owner) {
     auto& select = *doc.get_element(owner);
     if (value && !select.get_attribute16(u"multiple"))
-      for (auto option : select_options(doc, owner)) doc.get_element(option)->set_option_selected(false);
+      for (auto option : select_options(doc, owner)) doc.get_element(option)->adjust_option_selected(false);
     select.set_select_explicitly_empty(false);
   }
   doc.get_element(id)->set_option_selected(value);
@@ -83,5 +119,6 @@ inline void select_set_option(DocumentAggregate& doc, NodeId id, bool value) {
 inline void select_reset(DocumentAggregate& doc, NodeId id) {
   doc.get_element(id)->set_select_explicitly_empty(false);
   for (auto option : select_options(doc, id)) doc.get_element(option)->reset_option_selected();
+  select_children_changed(doc, id, {});
 }
 }

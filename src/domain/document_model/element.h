@@ -152,6 +152,10 @@ class Element : public Node {
   }
   // Constructor selectedness, unlike an IDL .selected write, is not dirty.
   void initialize_option_selected(bool value) noexcept { initial_selection_ = value; }
+  void adjust_option_selected(bool value) noexcept {
+    if (selected_override_) selected_override_ = value;
+    else initial_selection_ = value;
+  }
   void set_option_selected(bool value) noexcept { selected_override_ = value; }
   void reset_option_selected() noexcept { selected_override_.reset(); initial_selection_.reset(); }
   bool select_explicitly_empty() const noexcept { return select_explicitly_empty_; }

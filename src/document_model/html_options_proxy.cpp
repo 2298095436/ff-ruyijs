@@ -33,6 +33,28 @@ class OptionsHandler final : public js::BaseProxyHandler {
       desc.set(mozilla::Some(JS::PropertyDescriptor::Data(value,
           {JS::PropertyAttribute::Enumerable, JS::PropertyAttribute::Configurable,
            JS::PropertyAttribute::Writable})));
+    } else if (id.isString() && desc.isNothing()) {
+      // Reuse namedItem's tree-order lookup. Do not cache a node on the
+      // collection: renames do not invalidate the select's tree revision.
+      bool builtIn = false;
+      if (!JS_HasPropertyById(cx, target, id, &builtIn)) return false;
+      if (builtIn) return true;
+      JS::RootedValue key(cx), object(cx, JS::ObjectValue(*target)), value(cx);
+      DomString name;
+      if (!JS_IdToValue(cx, id, &key) || !String(cx, key, &name)) return false;
+      auto* record = CollectionReceiver(cx, object, CollectionKind::HTMLCollection);
+      if (!record) return false;
+      State& state = *record->dataOwner;
+      NodeKey found;
+      {
+        JSAutoRealm realm(cx, state.page);
+        if (!CollectionNamedItem(state, *record, name, &found)) return false;
+      }
+      if (found.node) {
+        if (!state.Wrap(found, &value)) return false;
+        desc.set(mozilla::Some(JS::PropertyDescriptor::Data(value,
+            {JS::PropertyAttribute::Configurable})));
+      }
     }
     return true;
   }

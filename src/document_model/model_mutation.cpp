@@ -8,6 +8,7 @@
 // is no second tree, index or record list.
 #include "document_model/model_internal.h"
 #include "domain/document_model/input_radio_membership.h"
+#include "domain/document_model/select_state.h"
 #include <utility>
 
 namespace ruyijs::document_model {
@@ -100,6 +101,7 @@ void Model::Impl::Neighbours(const NodeKey& parent, domain::NodeId node,
 void Model::Impl::NoteInserted(const NodeKey& parent, const std::vector<domain::NodeId>& added) {
   if (added.empty()) return;
   domain::input_radio_inserted(owner(parent), added);
+  domain::select_children_changed(owner(parent), parent.node, added);
   std::vector<NodeKey> keys;
   keys.reserve(added.size());
   for (domain::NodeId node : added) keys.push_back(Key(parent.document, node));
@@ -130,6 +132,7 @@ void Model::Impl::NoteRemoved(const NodeKey& parent, const std::vector<domain::N
 void Model::Impl::NoteRemovedKeys(const NodeKey& parent, const std::vector<NodeKey>& removed,
                                   const NodeKey& previous, const NodeKey& next) {
   if (removed.empty()) return;
+  domain::select_children_changed(owner(parent), parent.node, {});
   // A removal can disconnect a frame whose context must be retired; the
   // inserted-scope list stays empty.
   NotifyStructure(parent.document, {}, removed);
@@ -147,6 +150,7 @@ void Model::Impl::NoteReplace(const NodeKey& parent, const std::vector<domain::N
                               const std::vector<domain::NodeId>& removed) {
   if (added.empty() && removed.empty()) return;
   if (!added.empty()) domain::input_radio_inserted(owner(parent), added);
+  domain::select_children_changed(owner(parent), parent.node, added);
   std::vector<NodeKey> keys;
   keys.reserve(added.size());
   for (domain::NodeId node : added) keys.push_back(Key(parent.document, node));
