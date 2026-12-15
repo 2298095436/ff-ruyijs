@@ -6,7 +6,8 @@
 
 namespace ruyijs::document_model {
 namespace {
-bool ClearGenerated(State& state, JS::HandleObject target, JS::HandleObject cache) {
+bool ClearGenerated(State& state, JS::HandleObject target, JS::HandleObject cache,
+                    bool onDocument = false) {
   if (!cache) return true;
   JS::Rooted<JS::IdVector> ids(state.cx, JS::IdVector(state.cx));
   if (!JS_Enumerate(state.cx, cache, &ids)) return false;
@@ -20,14 +21,15 @@ bool ClearGenerated(State& state, JS::HandleObject target, JS::HandleObject cach
     // configurability or enumerability override stays in control.
     if (descriptor.isNothing() || !descriptor->isDataDescriptor() ||
         descriptor->value() != old || !descriptor->configurable() ||
-        descriptor->enumerable() != id.isInt() || descriptor->writable() != id.isInt()) continue;
+        descriptor->enumerable() != (onDocument || id.isInt()) ||
+        descriptor->writable() != (!onDocument && id.isInt())) continue;
     JS::ObjectOpResult removed;
     if (!JS_DeletePropertyById(state.cx, target, id, removed) || !removed.ok()) return false;
   }
   return true;
 }
 bool Put(State& state, JS::HandleObject target, JS::HandleObject cache, JS::HandleId id,
-         JS::HandleValue value, bool inherited) {
+         JS::HandleValue value, bool inherited, bool onDocument = false) {
   bool exists = false;
   // The target can be resolving this exact id. Inspect its prototype
   // separately so SpiderMonkey's recursion guard cannot hide a method.
@@ -39,7 +41,9 @@ bool Put(State& state, JS::HandleObject target, JS::HandleObject cache, JS::Hand
   }
   if (!JS_AlreadyHasOwnPropertyById(state.cx, target, id, &exists)) return false;
   if (exists) return true;
-  return JS_DefinePropertyById(state.cx, target, id, value, id.isInt() ? JSPROP_ENUMERATE : JSPROP_READONLY) &&
+  const unsigned flags = onDocument ? JSPROP_ENUMERATE | JSPROP_READONLY
+                                    : (id.isInt() ? JSPROP_ENUMERATE : JSPROP_READONLY);
+  return JS_DefinePropertyById(state.cx, target, id, value, flags) &&
       JS_DefinePropertyById(state.cx, cache, id, value, JSPROP_ENUMERATE);
 }
 }
@@ -50,7 +54,9 @@ bool StaleFormNames(State& state, JS::HandleObject collection) {
       ? &JS::GetReservedSlot(collection, 3).toObject() : nullptr);
   JS::RootedObject namedCache(state.cx, JS::GetReservedSlot(collection, 4).isObject()
       ? &JS::GetReservedSlot(collection, 4).toObject() : nullptr);
-  if (form && !ClearGenerated(state, form, formCache)) return false;
+  const auto* record = static_cast<CollectionRecord*>(JS::GetReservedSlot(collection, 0).toPrivate());
+  if (form && !ClearGenerated(state, form, formCache,
+                              record && record->filter == CollectionFilter::DocumentForms)) return false;
   if (!ClearGenerated(state, collection, namedCache)) return false;
   JS::SetReservedSlot(collection, 3, JS::UndefinedValue());
   JS::SetReservedSlot(collection, 4, JS::UndefinedValue());
@@ -66,9 +72,7 @@ bool MaterializeDocumentForms(State& state, JS::HandleObject collection, Collect
   if (!byName || !byKey) return false;
   JS::SetReservedSlot(collection, 3, JS::ObjectValue(*byName));
   JS::SetReservedSlot(collection, 4, JS::ObjectValue(*byKey));
-  // document.forms accepts both id and name. Only a name exposes a form
-  // on the document itself, where duplicate names produce a live collection.
-  std::map<DomString, std::vector<NodeKey>> names;
+  // document.forms is restricted to forms, looked up by either id or name.
   for (auto key : record.items) {
     JS::RootedValue node(cx);
     if (!state.Wrap(key, &node)) return false;
@@ -81,22 +85,32 @@ bool MaterializeDocumentForms(State& state, JS::HandleObject collection, Collect
       if (!Value(cx, DomStringView(*name), &text) || !JS_ValueToId(cx, text, &id)) return false;
       if (id.isInt()) continue;
       if (!Put(state, collection, byKey, id, node, true)) return false;
-      if (DomStringView(attr) == u"name") names[*name].push_back(key);
     }
   }
-  for (const auto& [name, nodes] : names) {
+  // Document keys also include named images, embeds and objects. Keep tree
+  // order on the document and use live views for duplicate matches.
+  std::vector<NodeKey> matches;
+  std::vector<DomString> names;
+  if (!state.Check(state.model.DocumentNamed(record.scope, nullptr, &matches, &names))) return false;
+  std::map<DomString, size_t> counts;
+  for (const auto& name : names) ++counts[name];
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto& name = names[i];
+    auto& count = counts[name];
+    if (!count) continue;
     JS::RootedValue text(cx), value(cx);
     JS::RootedId id(cx);
     if (!Value(cx, DomStringView(name), &text) || !JS_ValueToId(cx, text, &id)) return false;
-    if (nodes.size() == 1) {
-      if (!state.Wrap(nodes.front(), &value)) return false;
+    if (count == 1) {
+      if (!state.Wrap(matches[i], &value)) return false;
     } else {
-      auto* group = FormCollection(state, record.scope, CollectionFilter::WindowNamed, name);
+      auto* group = FormCollection(state, record.scope, CollectionFilter::DocumentNamed, name);
       if (!group) return false;
       value.setObject(*group->object);
     }
     // HTMLDocument overrides inherited properties; HTMLCollection does not.
-    if (!Put(state, document, byName, id, value, false)) return false;
+    if (!Put(state, document, byName, id, value, false, true)) return false;
+    count = 0;
   }
   return true;
 }

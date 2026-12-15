@@ -8,6 +8,7 @@
 #include "js/PropertyDescriptor.h"
 #include "js/Realm.h"
 #include "jsfriendapi.h"
+#include <set>
 
 namespace ruyijs::document_model {
 namespace {
@@ -19,6 +20,29 @@ bool Write(JSContext* cx, JS::HandleObject proxy, uint32_t index, JS::HandleValu
   JS::RootedValue target(cx, js::GetProxyPrivate(proxy));
   auto* record = CollectionReceiver(cx, target, CollectionKind::HTMLCollection);
   return record && SetOptionAt(*record, index, value);
+}
+
+// Named options are virtual properties. A rename does not change tree order,
+// so neither the descriptor nor mutation checks can rely on cached names.
+bool NamedOption(JSContext* cx, JS::HandleObject target, JS::HandleId id,
+                 JS::MutableHandleValue value) {
+  value.setUndefined();
+  if (!id.isString()) return true;
+  bool present = false;
+  if (!JS_HasPropertyById(cx, target, id, &present)) return false;
+  if (present) return true;
+  JS::RootedValue key(cx), object(cx, JS::ObjectValue(*target));
+  DomString name;
+  if (!JS_IdToValue(cx, id, &key) || !String(cx, key, &name)) return false;
+  auto* record = CollectionReceiver(cx, object, CollectionKind::HTMLCollection);
+  if (!record) return false;
+  State& state = *record->dataOwner;
+  NodeKey found;
+  {
+    JSAutoRealm realm(cx, state.page);
+    if (!CollectionNamedItem(state, *record, name, &found)) return false;
+  }
+  return !found.node || state.Wrap(found, value);
 }
 
 class OptionsHandler final : public js::BaseProxyHandler {
@@ -34,24 +58,9 @@ class OptionsHandler final : public js::BaseProxyHandler {
           {JS::PropertyAttribute::Enumerable, JS::PropertyAttribute::Configurable,
            JS::PropertyAttribute::Writable})));
     } else if (id.isString() && desc.isNothing()) {
-      // Reuse namedItem's tree-order lookup. Do not cache a node on the
-      // collection: renames do not invalidate the select's tree revision.
-      bool builtIn = false;
-      if (!JS_HasPropertyById(cx, target, id, &builtIn)) return false;
-      if (builtIn) return true;
-      JS::RootedValue key(cx), object(cx, JS::ObjectValue(*target)), value(cx);
-      DomString name;
-      if (!JS_IdToValue(cx, id, &key) || !String(cx, key, &name)) return false;
-      auto* record = CollectionReceiver(cx, object, CollectionKind::HTMLCollection);
-      if (!record) return false;
-      State& state = *record->dataOwner;
-      NodeKey found;
-      {
-        JSAutoRealm realm(cx, state.page);
-        if (!CollectionNamedItem(state, *record, name, &found)) return false;
-      }
-      if (found.node) {
-        if (!state.Wrap(found, &value)) return false;
+      JS::RootedValue value(cx);
+      if (!NamedOption(cx, target, id, &value)) return false;
+      if (value.isObject()) {
         desc.set(mozilla::Some(JS::PropertyDescriptor::Data(value,
             {JS::PropertyAttribute::Configurable})));
       }
@@ -66,6 +75,9 @@ class OptionsHandler final : public js::BaseProxyHandler {
       return Write(cx, proxy, uint32_t(id.toInt()), value) && result.succeed();
     }
     JS::RootedObject target(cx, Target(proxy));
+    JS::RootedValue named(cx);
+    if (!NamedOption(cx, target, id, &named)) return false;
+    if (named.isObject()) return result.failCantRedefineProp();
     return JS_DefinePropertyById(cx, target, id, desc, result);
   }
   bool set(JSContext* cx, JS::HandleObject proxy, JS::HandleId id, JS::HandleValue value,
@@ -77,7 +89,33 @@ class OptionsHandler final : public js::BaseProxyHandler {
   bool ownPropertyKeys(JSContext* cx, JS::HandleObject proxy,
                        JS::MutableHandleIdVector keys) const override {
     JS::RootedObject target(cx, Target(proxy));
-    return js::GetPropertyKeys(cx, target, JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS, keys);
+    JS::RootedIdVector own(cx);
+    if (!js::GetPropertyKeys(cx, target, JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS, &own))
+      return false;
+    for (size_t i = 0; i < own.length(); ++i)
+      if (own[i].isInt() && !keys.append(own[i])) return false;
+    JS::RootedValue object(cx, JS::ObjectValue(*target));
+    auto* record = CollectionReceiver(cx, object, CollectionKind::HTMLCollection);
+    if (!record) return false;
+    State& state = *record->dataOwner;
+    std::set<DomString> seen;
+    // Gecko lists each option's name before its id, then user properties.
+    for (const auto option : record->items) {
+      for (const auto attr : {u"name", u"id"}) {
+        std::optional<DomString> name;
+        if (!state.Check(state.model.GetAttribute(option, attr, &name))) return false;
+        if (!name || name->empty() || !seen.insert(*name).second) continue;
+        JS::RootedValue text(cx);
+        JS::RootedId id(cx);
+        bool present = false;
+        if (!Value(cx, DomStringView(*name), &text) || !JS_ValueToId(cx, text, &id) ||
+            !JS_HasPropertyById(cx, target, id, &present)) return false;
+        if (!present && !keys.append(id)) return false;
+      }
+    }
+    for (size_t i = 0; i < own.length(); ++i)
+      if (!own[i].isInt() && !keys.append(own[i])) return false;
+    return true;
   }
   bool delete_(JSContext* cx, JS::HandleObject proxy, JS::HandleId id,
                JS::ObjectOpResult& result) const override {
@@ -86,6 +124,10 @@ class OptionsHandler final : public js::BaseProxyHandler {
       bool present;
       if (!JS_AlreadyHasOwnPropertyById(cx, target, id, &present)) return false;
       if (present) return result.failCantDelete();
+    } else if (id.isString()) {
+      JS::RootedValue named(cx);
+      if (!NamedOption(cx, target, id, &named)) return false;
+      if (named.isObject()) return result.failCantDelete();
     }
     return JS_DeletePropertyById(cx, target, id, result);
   }

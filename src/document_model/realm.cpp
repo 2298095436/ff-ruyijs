@@ -56,7 +56,7 @@ void TraceNode(JSTracer* tracer, JSObject* object) {
   if (owner && wrapper->factory)
     wrapper->factory->interaction.RefreshBorrowed(JS::GetReservedSlot(object, 1).toPrivate(), object);
 }
-const JSClassOps kNodeOps = {nullptr, nullptr, nullptr, FormEnumerate, FormResolve, nullptr,
+const JSClassOps kNodeOps = {nullptr, FormDelete, nullptr, FormEnumerate, FormResolve, nullptr,
                              FinalizeNode, nullptr, nullptr, TraceNode};
 }  // namespace
 // Slot 0 names this wrapper's native record and slot 1 the borrowed Interaction

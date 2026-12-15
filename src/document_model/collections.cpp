@@ -277,6 +277,9 @@ bool Collect(State& state, CollectionRecord& record) {
     case CollectionKind::HTMLCollection:
       if (record.filter == CollectionFilter::WindowNamed) {
         if (!state.Check(model.WindowNamed(record.scope, record.argument, &nodes))) return false;
+      } else if (record.filter == CollectionFilter::DocumentNamed) {
+        DomStringView name(record.argument);
+        if (!state.Check(model.DocumentNamed(record.scope, &name, &nodes, nullptr))) return false;
       } else if (record.filter == CollectionFilter::AllNamed) {
         DomStringView name(record.argument);
         if (!state.Check(model.AllNamed(record.scope, &name, &nodes, nullptr))) return false;

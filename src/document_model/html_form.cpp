@@ -1,5 +1,6 @@
 #include "document_model/html_form.h"
 #include "js/Object.h"
+#include "js/PropertyDescriptor.h"
 #include "js/Realm.h"
 #include "js/Symbol.h"
 #include <cstring>
@@ -29,14 +30,31 @@ bool FormResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* 
   auto* entry = FormObject(object);
   if (!entry) return true;
   if (entry->isForm == kHtmlDocument) {
-    if (id.isInt()) return true;
     if (!FormCollection(*entry->owner, entry->key, CollectionFilter::DocumentForms, u"form")) return false;
   } else if (!FormCollection(*entry->owner, entry->key)) return false;
-  // Inspecting this exact id must not recursively enter the resolve hook.
-  entry->owner->syncing = true;
-  bool ok = JS_HasOwnPropertyById(cx, object, id, resolved);
-  entry->owner->syncing = false;
-  return ok;
+  return JS_AlreadyHasOwnPropertyById(cx, object, id, resolved);
+}
+bool FormDelete(JSContext* cx, JS::HandleObject object, JS::HandleId id, JS::ObjectOpResult& result) {
+  if (id.isSymbol()) return result.succeed();
+  auto* entry = FormObject(object);
+  if (!entry || entry->isForm != kHtmlDocument) return result.succeed();
+  auto* list = entry->owner->FindCollection(CollectionKind::HTMLCollection, entry->key,
+                                            CollectionFilter::DocumentForms, u"form");
+  if (!list) return result.succeed();
+  JS::RootedValue slot(cx, JS::GetReservedSlot(list->object, 3));
+  if (!slot.isObject()) return result.succeed();
+  JS::RootedObject names(cx, &slot.toObject());
+  bool generated = false;
+  if (!JS_AlreadyHasOwnPropertyById(cx, names, id, &generated)) return false;
+  if (!generated) return result.succeed();
+  JS::RootedValue original(cx);
+  JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+  if (!JS_GetPropertyById(cx, names, id, &original) ||
+      !JS_GetOwnPropertyDescriptorById(cx, object, id, &desc)) return false;
+  if (desc.isSome() && desc->isDataDescriptor() && !desc->writable() &&
+      desc->enumerable() && desc->value() == original)
+    return result.failCantDelete();
+  return result.succeed();
 }
 bool FormEnumerate(JSContext*, JS::HandleObject object, JS::MutableHandleIdVector, bool) {
   auto* entry = FormObject(object);
@@ -48,6 +66,12 @@ bool FormEnumerate(JSContext*, JS::HandleObject object, JS::MutableHandleIdVecto
 Collection* FormCollection(State& state, NodeKey form, CollectionFilter filter, DomStringView name) {
   const auto kind = filter == CollectionFilter::RadioGroup ? CollectionKind::NodeList : CollectionKind::HTMLCollection;
   auto* list = state.FindCollection(kind, form, filter, name);
+  // The document wrapper owns the live view. Its parent slot and generated
+  // properties are already valid until a relevant edit invalidates them.
+  if (list && filter == CollectionFilter::DocumentForms && !list->record->stale &&
+      list->record->revision == state.model.DocumentFormsRevision() &&
+      state.syncedRevision == state.model.StructureRevision())
+    return list;
   bool previous = state.syncing;
   state.syncing = true;
   if (!list) list = state.NewCollection(kind, form, filter, name, true);

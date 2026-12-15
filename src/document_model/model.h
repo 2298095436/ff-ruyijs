@@ -490,6 +490,8 @@ class Model final {
                   std::vector<NodeKey>* nodes, std::vector<DomString>* names) const noexcept;
   Status WindowNamed(NodeKey root, DomStringView name,
                      std::vector<NodeKey>* nodes) const noexcept;
+  Status DocumentNamed(NodeKey root, const DomStringView* name, std::vector<NodeKey>* nodes,
+                       std::vector<DomString>* names) const noexcept;
   // The CSS subset behind querySelector/querySelectorAll (model_selector.cpp).
   // Unsupported or malformed syntax reports Syntax, never a silent non-match.
   // Results are descendants of root in tree order, excluding root itself.

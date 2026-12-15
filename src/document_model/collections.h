@@ -45,7 +45,7 @@ enum class CollectionKind : uint8_t { NodeList, HTMLCollection, TokenList, Attri
 enum class CollectionFilter : uint8_t { None, Children, TagName, ClassNames, Name, TagNameNS,
                                         LinkHref, AnchorName, TableRows, TableBodies, TableCells,
                                         SelectOptions, FormControls, RadioGroup, All, AllNamed, WindowNamed,
-                                        DocumentForms, SelectedOptions };
+                                        DocumentForms, SelectedOptions, DocumentNamed };
 
 struct CollectionRecord {
   CollectionKind kind = CollectionKind::NodeList;
@@ -91,6 +91,7 @@ inline uint64_t TargetCollectionRevision(const Model& model, const CollectionRec
         case CollectionFilter::ClassNames:
           return model.ClassRevision();
         case CollectionFilter::DocumentForms:
+        case CollectionFilter::DocumentNamed:
           return model.DocumentFormsRevision();
         default:
           return model.StructureRevision();

@@ -170,6 +170,58 @@ CASES = {
           if (document.forms!==f || forms.namedItem('forms')!==f) return false;
           f.remove(); return document.forms===forms && !forms.length;
         } finally { f.remove() }""",
+    "numericFormName": """const f=document.createElement('form'); f.name='123';
+        document.body.appendChild(f);
+        try {
+          if (document['123']!==f || document.forms[123] || document.forms.namedItem('123')!==f) return false;
+          f.name='456'; return !document['123'] && document['456']===f;
+        } finally { f.remove() }""",
+    "mixedDocumentName": """const f=document.createElement('form'), im=document.createElement('img');
+        f.name=im.name='formPic'; document.body.append(f,im);
+        try {
+          const group=document.formPic;
+          if (!(group instanceof HTMLCollection) || group.length!==2 || group[0]!==f || group[1]!==im ||
+              document.forms.length!==1 || document.forms.formPic!==f) return false;
+          im.remove(); if (group.length!==1 || document.formPic!==f) return false;
+          document.body.prepend(im);
+          // Firefox retains insertion order after reinsertion; Chromium uses tree order.
+          if (document.formPic!==group || group.length!==2 ||
+              !Array.from(group).includes(im) || !Array.from(group).includes(f)) return false;
+          f.remove(); return group.length===1 && document.formPic===im && !document.forms.formPic;
+        } finally { f.remove(); im.remove() }""",
+    "documentNameDescriptor": """const f=document.createElement('form'); f.name='namedDesc';
+        document.body.append(f);
+        try {
+          const d=Object.getOwnPropertyDescriptor(document,'namedDesc');
+          if (!d || !d.enumerable || !d.configurable || d.writable || d.value!==f ||
+              Reflect.deleteProperty(document,'namedDesc') || document.namedDesc!==f) return false;
+          f.remove(); if ('namedDesc' in document) return false;
+          Object.defineProperty(document,'namedDesc',{configurable:true,value:42});
+          return document.namedDesc===42 && Reflect.deleteProperty(document,'namedDesc');
+        } finally { f.remove(); delete document.namedDesc }""",
+    "documentObjectNames": """const obj=document.createElement('object'), f=document.createElement('form');
+        obj.id=f.name='objectGroup'; obj.setAttribute('name','objectGroup'); document.body.append(obj,f);
+        try {
+          const group=document.objectGroup;
+          if (group.length!==2 || group[0]!==obj || group[1]!==f) return false;
+          obj.removeAttribute('name'); if (group.length!==2 || group[0]!==obj) return false;
+          obj.id='otherId'; return document.otherId===obj && document.objectGroup===f && group.length===1;
+        } finally { obj.remove(); f.remove() }""",
+    "optionOwnNames": """const x=new Option('X'),y=new Option('Y'); x.id='ident'; y.id='second';
+        x.setAttribute('name','nick'); y.setAttribute('name','nick'); a.extra=7; s.append(x,y);
+        if (Object.keys(a).join()!=='0,1,extra' ||
+            Object.getOwnPropertyNames(a).join()!=='0,1,nick,ident,second,extra') return false;
+        x.id='renamed'; y.setAttribute('name','item');
+        return !a.ident && a.renamed===x && typeof a.item==='function' &&
+          Object.getOwnPropertyNames(a).join()==='0,1,nick,renamed,second,extra'""",
+    "optionDeleteName": """const x=new Option('X'); x.id='delName'; s.add(x);
+        if (Reflect.deleteProperty(a,'delName') || Reflect.set(a,'delName',7) || a.delName!==x) return false;
+        x.remove(); return Reflect.deleteProperty(a,'delName') && !a.delName""",
+    "optionDefineName": """const x=new Option('X'); x.id='defName'; s.add(x);
+        if (Reflect.defineProperty(a,'defName',{value:12,configurable:true}) || a.defName!==x) return false;
+        x.id='otherName';
+        return Reflect.defineProperty(a,'defName',{value:12,configurable:true}) &&
+          a.defName===12 && a.otherName===x && Reflect.deleteProperty(a,'defName')""",
     "formCollisions": """const f=document.createElement('form'); f.name='item'; f.id='length';
         const forms=document.forms; document.body.appendChild(f);
         try {

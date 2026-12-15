@@ -91,7 +91,7 @@ struct Model::Impl {
   uint64_t tree = 1;
   // Bumped by tree changes and class-attribute changes (ClassRevision).
   uint64_t classes = 1;
-  // Document form names depend on form membership, tree order and id/name.
+  // Document forms and named properties depend on membership, order and id/name.
   // Unclassified edits invalidate by default, including parsing and adoption.
   uint64_t documentForms = 1;
   // Unchanged by edits of elements outside a document (ConnectedRevision).
@@ -107,7 +107,10 @@ struct Model::Impl {
       const auto* node = doc.get_node(id);
       if (!node) return true;
       const auto* element = doc.get_element(id);
-      if (element && domain::ascii_lower(element->tag_name().local16()) == u"form") return true;
+      if (element) {
+        const auto tag = domain::ascii_lower(element->tag_name().local16());
+        if (tag == u"form" || tag == u"img" || tag == u"embed" || tag == u"object") return true;
+      }
       for (auto child : node->child_ids()) {
         const auto* data = doc.get_node(child);
         if (!data || data->node_type() != domain::NodeType::Text) return true;
