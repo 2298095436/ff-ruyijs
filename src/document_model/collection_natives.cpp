@@ -24,7 +24,7 @@ bool CollectionLength(JSContext* cx, unsigned argc, JS::Value* vp) {
 // is `name`, or whose name attribute is `name`. An earlier name beats a later
 // id. A unique id is used only when FastNamedItemId can prove that element is
 // first in the collection, so the scan cannot find an earlier name.
-static bool Named(State& state, CollectionRecord& record, DomStringView name, NodeKey* found) {
+bool CollectionNamedItem(State& state, CollectionRecord& record, DomStringView name, NodeKey* found) {
   if (name.empty()) { *found = {}; return true; }
   bool taken = false;
   if (!FastNamedItemId(state, record, name, found, &taken)) return false;
@@ -61,7 +61,7 @@ static bool Call(JSContext* cx, unsigned argc, JS::Value* vp) {
     NodeKey found;
     {
       JSAutoRealm realm(cx, state.page);
-      if (!Named(state, *record, name, &found)) return false;
+      if (!CollectionNamedItem(state, *record, name, &found)) return false;
     }
     return state.Wrap(found, args.rval());
   }

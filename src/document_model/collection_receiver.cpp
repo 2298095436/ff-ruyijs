@@ -6,6 +6,7 @@
 namespace ruyijs::document_model {
 CollectionRecord* CollectionReceiver(JSContext* cx, JS::HandleValue value, CollectionKind kind) {
   JSObject* object = value.isObject() ? js::CheckedUnwrapStatic(&value.toObject()) : nullptr;
+  if (object && kind == CollectionKind::HTMLCollection) object = OptionsTarget(object);
   auto* record = object && JS::GetClass(object) == &kCollectionClass
       ? static_cast<CollectionRecord*>(JS::GetReservedSlot(object, 0).toPrivate()) : nullptr;
   if (record && record->dataOwner && record->kind == kind) {

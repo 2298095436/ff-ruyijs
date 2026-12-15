@@ -116,6 +116,8 @@ void TraceCollection(JSTracer*, JSObject*);
 
 // Checked native brand and interface kind, independent of the callee realm.
 CollectionRecord* CollectionReceiver(JSContext*, JS::HandleValue, CollectionKind);
+JSObject* OptionsTarget(JSObject*);
+bool CollectionNamedItem(State&, CollectionRecord&, DomStringView, NodeKey*);
 // Current element/token count, from the record the caller already validated.
 size_t CollectionCount(const CollectionRecord&);
 // Materializes index `index` of a record as a JS value; false only on OOM.

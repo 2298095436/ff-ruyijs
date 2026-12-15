@@ -68,7 +68,10 @@ bool Call(JSContext* cx, unsigned argc, JS::Value* vp) {
   }
   if (!argc) return TypeError(cx, "CustomElementRegistry method requires a name");
   DomString name;
-  if (!Name(cx, args[0], &name)) return false;
+  // get() is a DOMString lookup, not a request to register a definition.
+  if (op == Get) {
+    if (!String(cx, args[0], &name)) return false;
+  } else if (!Name(cx, args[0], &name)) return false;
   if (op == Get || op == WhenDefined) {
     if (auto* entry = Find(state, name)) {
       if (op == Get) args.rval().setObject(*entry->constructor->get());

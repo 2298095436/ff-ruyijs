@@ -8,11 +8,9 @@
 namespace ruyijs::document_model {
 namespace {
 CollectionRecord* Receiver(JSContext* cx, const JS::CallArgs& args) {
-  JS::RootedObject object(cx, args.thisv().isObject()
-      ? js::CheckedUnwrapStatic(&args.thisv().toObject()) : nullptr);
-  auto* record = object && JS::GetClass(object) == &kCollectionClass
-      ? static_cast<CollectionRecord*>(JS::GetReservedSlot(object, 0).toPrivate()) : nullptr;
-  if (!record || record->filter != CollectionFilter::SelectOptions) {
+  auto* record = CollectionReceiver(cx, args.thisv(), CollectionKind::HTMLCollection);
+  if (!record) return nullptr;
+  if (record->filter != CollectionFilter::SelectOptions) {
     TypeError(cx, "HTMLOptionsCollection receiver is incompatible"); return nullptr;
   }
   return record;
@@ -22,45 +20,61 @@ bool Get(JSContext* cx, unsigned argc, JS::Value* vp) {
   int field = FunctionSlot(args);
   auto* record = Receiver(cx, args);
   if (!record) return false;
-  args.rval().setNumber(field ? -1 : double(CollectionCount(*record))); return true;
+  if (!field) {
+    args.rval().setNumber(double(CollectionCount(*record)));
+    return true;
+  }
+  State& state = *record->dataOwner;
+  JSAutoRealm realm(cx, state.page);
+  int32_t index;
+  if (!state.Check(state.model.SelectIndex(record->scope, &index))) return false;
+  args.rval().setInt32(index);
+  return true;
 }
 bool Set(JSContext* cx, unsigned argc, JS::Value* vp) {
   auto args = JS::CallArgsFromVp(argc, vp);
   int field = FunctionSlot(args);
-  if (!Receiver(cx, args)) return false;
-  uint32_t length; int32_t index;
+  auto* record = Receiver(cx, args);
+  if (!record) return false;
+  uint32_t length = 0; int32_t index = 0;
   if (field ? !JS::ToInt32(cx, args.get(0), &index) : !JS::ToUint32(cx, args.get(0), &length)) return false;
+  State& state = *record->dataOwner;
+  JSAutoRealm realm(cx, state.page);
+  if (field ? !state.Check(state.model.SetSelectIndex(record->scope, index))
+            : !ResizeOptions(*record, length)) return false;
   args.rval().setUndefined(); return true;
 }
 bool Call(JSContext* cx, unsigned argc, JS::Value* vp) {
   auto args = JS::CallArgsFromVp(argc, vp);
   int op = FunctionSlot(args);
-  if (!Receiver(cx, args)) return false;
+  auto* record = Receiver(cx, args);
+  if (!record) return false;
   if (!argc) return TypeError(cx, "HTMLOptionsCollection method requires an argument");
   if (op == 0) {
-    JS::RootedObject object(cx, args[0].isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
-    auto* entry = object && JS::GetClass(object) == &kNodeClass
-        ? static_cast<Wrapper*>(JS::GetReservedSlot(object, 0).toPrivate()) : nullptr;
-    if (!entry || entry->dead || !entry->owner) return TypeError(cx, "Expected an option or optgroup");
-    JSAutoRealm realm(cx, entry->owner->page);
-    NodeSnapshot node;
-    if (!entry->owner->Check(entry->owner->model.Inspect(entry->key, &node))) return false;
-    if (std::strcmp(node.interface_name, "HTMLOptionElement") &&
-        std::strcmp(node.interface_name, "HTMLOptGroupElement")) return TypeError(cx, "Expected an option or optgroup");
+    if (!AddOption(cx, *record, args)) return false;
   } else {
     int32_t index;
-    if (!JS::ToInt32(cx, args[0], &index)) return false;
+    if (!JS::ToInt32(cx, args[0], &index) || !RemoveOption(*record, index)) return false;
   }
   args.rval().setUndefined(); return true;
 }
 }
-bool SelectOptions(Wrapper& entry, JS::MutableHandleValue out) {
+Collection* SelectList(Wrapper& entry) {
   auto& state = *entry.owner;
   auto* list = state.FindCollection(CollectionKind::HTMLCollection, entry.key, CollectionFilter::SelectOptions, u"option");
   if (!list) list = state.NewCollection(CollectionKind::HTMLCollection, entry.key, CollectionFilter::SelectOptions, u"option", true);
-  if (!list || !state.SyncCollections()) return false;
-  JS::SetReservedSlot(list->object, 2, JS::ObjectValue(*entry.object));
-  out.setObject(*list->object); return true;
+  return list && state.SyncCollections() ? list : nullptr;
+}
+bool SelectOptions(Wrapper& entry, JS::MutableHandleValue out) {
+  auto* list = SelectList(entry);
+  if (!list) return false;
+  JSContext* cx = entry.owner->cx;
+  JS::RootedObject object(cx, list->object);
+  {
+    JSAutoRealm realm(cx, object);
+    if (!OptionsView(cx, object, out)) return false;
+  }
+  return JS_WrapValue(cx, out);
 }
 bool InstallOptionsCollection(State& state) {
   return state.Accessor("HTMLOptionsCollection", "length", Get, 0, Set) &&

@@ -123,7 +123,11 @@ bool Set(JSContext* cx, unsigned argc, JS::Value* vp) {
     state.Observe(p.iface, p.name, int(ApiAccess::Write));
     Status status;
     switch (p.kind) {
-      case Zero: break;
+      case Zero: {
+        auto* list = SelectList(*entry);
+        if (!list || !ResizeOptions(*list->record, number)) return false;
+        break;
+      }
       case MinusOne: status = state.model.SetSelectIndex(entry->key, index); break;
       case Empty: status = state.model.SetSelectValue(entry->key, text); break;
       case BoolAttr: status = flag ? state.model.SetAttribute(entry->key, p.attr, u"")
