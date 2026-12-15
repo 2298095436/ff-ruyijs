@@ -1,6 +1,7 @@
 #include "document_model/html_form.h"
 #include "js/Object.h"
 #include "js/PropertyDescriptor.h"
+#include <map>
 #include <set>
 
 namespace ruyijs::document_model {
@@ -46,6 +47,49 @@ bool StaleFormNames(State& state, JS::HandleObject collection) {
   if (!ClearGenerated(state, collection, namedCache)) return false;
   JS::SetReservedSlot(collection, 3, JS::UndefinedValue());
   JS::SetReservedSlot(collection, 4, JS::UndefinedValue());
+  return true;
+}
+bool MaterializeDocumentForms(State& state, JS::HandleObject collection, CollectionRecord& record) {
+  JSContext* cx = state.cx;
+  JS::RootedObject document(cx, &JS::GetReservedSlot(collection, 2).toObject());
+  if (!StaleFormNames(state, collection)) return false;
+  JS::RootedObject nullProto(cx);
+  JS::RootedObject byName(cx, JS_NewObjectWithGivenProto(cx, nullptr, nullProto));
+  JS::RootedObject byKey(cx, JS_NewObjectWithGivenProto(cx, nullptr, nullProto));
+  if (!byName || !byKey) return false;
+  JS::SetReservedSlot(collection, 3, JS::ObjectValue(*byName));
+  JS::SetReservedSlot(collection, 4, JS::ObjectValue(*byKey));
+  // document.forms accepts both id and name. Only a name exposes a form
+  // on the document itself, where duplicate names produce a live collection.
+  std::map<DomString, std::vector<NodeKey>> names;
+  for (auto key : record.items) {
+    JS::RootedValue node(cx);
+    if (!state.Wrap(key, &node)) return false;
+    for (const auto attr : {u"id", u"name"}) {
+      std::optional<DomString> name;
+      if (!state.Check(state.model.GetAttribute(key, attr, &name))) return false;
+      if (!name || name->empty()) continue;
+      JS::RootedValue text(cx);
+      JS::RootedId id(cx);
+      if (!Value(cx, DomStringView(*name), &text) || !JS_ValueToId(cx, text, &id)) return false;
+      if (id.isInt()) continue;
+      if (!Put(state, collection, byKey, id, node, true)) return false;
+      if (DomStringView(attr) == u"name") names[*name].push_back(key);
+    }
+  }
+  for (const auto& [name, nodes] : names) {
+    JS::RootedValue text(cx), value(cx);
+    JS::RootedId id(cx);
+    if (!Value(cx, DomStringView(name), &text) || !JS_ValueToId(cx, text, &id)) return false;
+    if (nodes.size() == 1) {
+      if (!state.Wrap(nodes.front(), &value)) return false;
+    } else {
+      auto* group = FormCollection(state, record.scope, CollectionFilter::WindowNamed, name);
+      if (!group) return false;
+      value.setObject(*group->object);
+    }
+    if (!Put(state, document, byName, id, value, true)) return false;
+  }
   return true;
 }
 bool MaterializeForm(State& state, JS::HandleObject collection, CollectionRecord& record) {

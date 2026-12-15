@@ -7,7 +7,8 @@
 namespace ruyijs::document_model {
 namespace {
 enum Kind { StringAttr, BoolAttr, Null, Zero, MinusOne, Empty, Size, Autocomplete,
-            Type, Selected, Text, TextFallback, Options, Validity, Message, WillValidate, Form };
+            Type, Selected, Text, TextFallback, Options, Validity, Message, WillValidate, Form,
+            OptionPosition, SelectedOptions };
 struct Property { const char* iface; const char* name; const char16_t* attr; Kind kind; bool set; };
 const Property kProperties[] = {
   {"HTMLSelectElement","autocomplete",u"autocomplete",Autocomplete,true},
@@ -22,7 +23,7 @@ const Property kProperties[] = {
   {"HTMLSelectElement","form",u"",Form,false},
   {"HTMLSelectElement","labels",u"",Null,false},
   {"HTMLSelectElement","options",u"",Options,false},
-  {"HTMLSelectElement","selectedOptions",u"",Null,false},
+  {"HTMLSelectElement","selectedOptions",u"",SelectedOptions,false},
   {"HTMLSelectElement","type",u"multiple",Type,false},
   {"HTMLSelectElement","validationMessage",u"",Message,false},
   {"HTMLSelectElement","validity",u"",Validity,false},
@@ -34,7 +35,7 @@ const Property kProperties[] = {
   {"HTMLOptionElement","text",u"",Text,true},
   {"HTMLOptionElement","value",u"value",TextFallback,true},
   {"HTMLOptionElement","form",u"",Form,false},
-  {"HTMLOptionElement","index",u"",Zero,false},
+  {"HTMLOptionElement","index",u"",OptionPosition,false},
   {"HTMLOptGroupElement","disabled",u"disabled",BoolAttr,true},
   {"HTMLOptGroupElement","label",u"label",StringAttr,true}
 };
@@ -74,6 +75,19 @@ bool Get(JSContext* cx, unsigned argc, JS::Value* vp) {
       case MinusOne: result.setInt32(-1); break;
       case Empty: if (!Value(cx, DomStringView(), &result)) return false; break;
       case Options: if (!SelectOptions(*entry, &result)) return false; break;
+      case OptionPosition: {
+        int32_t index = 0;
+        if (!state.Check(state.model.OptionIndex(entry->key, &index))) return false;
+        result.setInt32(index); break;
+      }
+      case SelectedOptions: {
+        auto* list = state.FindCollection(CollectionKind::HTMLCollection, entry->key,
+                                          CollectionFilter::SelectedOptions, u"");
+        if (!list) list = state.NewCollection(CollectionKind::HTMLCollection, entry->key,
+                                              CollectionFilter::SelectedOptions, u"", true);
+        if (!list || !state.SyncCollections()) return false;
+        result.setObject(*list->object); break;
+      }
       case Validity: if (!ControlValidity(*entry, &result)) return false; break;
       case Size:
         if (!state.Check(state.model.SelectSize(entry->key, &number))) return false;

@@ -70,7 +70,7 @@ Status Model::ResetInputValues(NodeKey form) noexcept {
       check.dirty = false;
     }
     for (const auto id : nodes) domain::input_join_radio(doc, id);
-    State().TouchStyle();
+    State().TouchAttribute();
   });
 }
 }  // namespace ruyijs::document_model

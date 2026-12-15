@@ -53,6 +53,62 @@ CASES = {
     "submission": """const f=document.createElement('form'); f.appendChild(s); s.name='choice';
         s.add(new Option('A','a')); s.add(new Option('B','b')); s.options.selectedIndex=1;
         return new FormData(f).get('choice')==='b'""",
+    "constructorDefaults": """const o=new Option('a',undefined,false,true);
+        if (!o.selected || o.hasAttribute('value') || o.value!=='a') return false;
+        o.defaultSelected=true; o.defaultSelected=false;
+        if (o.selected) return false;
+        o.selected=true; o.defaultSelected=true; o.defaultSelected=false;
+        return o.selected && Option.length===0 && Object.getPrototypeOf(o)===Option.prototype""",
+    "position": """const g=document.createElement('optgroup'), x=new Option('X');
+        g.appendChild(x); s.add(new Option('A')); s.add(g);
+        if (x.index!==1 || a.item(1)!==x) return false;
+        a.add(new Option('B'),0); if (x.index!==2) return false;
+        x.remove(); return x.index===0 && a.length===2""",
+    "liveSelection": """const live=s.selectedOptions, x=new Option('X'), y=new Option('Y');
+        if (!(live instanceof HTMLCollection) || live.length!==0) return false;
+        s.add(x); s.add(y);
+        if (live!==s.selectedOptions || live[0]!==x || live.length!==1) return false;
+        a.selectedIndex=1; if (live[0]!==y || live.item(0)!==y) return false;
+        s.value='X'; if (live[0]!==x) return false;
+        a.selectedIndex=-1; return !live.length && !live[0] && !x.selected && !y.selected""",
+    "multipleReset": """const f=document.createElement('form'); f.appendChild(s); s.multiple=true;
+        const x=new Option('x','X',true,true), y=new Option('y','Y'); s.add(x); s.add(y);
+        const live=s.selectedOptions; y.selected=true;
+        if (live.length!==2 || live[0]!==x || live[1]!==y) return false;
+        x.selected=false; if (live[0]!==y || live.length!==1) return false;
+        f.reset(); return live.length===1 && live[0]===x && !y.selected && a.selectedIndex===0""",
+    "documentNamed": """const f=document.createElement('form'); f.id='byID'; f.name='byName';
+        document.body.appendChild(f);
+        try {
+          return document.byName===f && document.byID===undefined &&
+            document.forms.byID===f && document.forms.byName===f && document.forms.namedItem('byName')===f;
+        } finally { f.remove() }""",
+    "formRename": """const f=document.createElement('form'), forms=document.forms;
+        f.name='oldEntry'; f.id='oldID'; document.body.appendChild(f);
+        try {
+          if (forms.oldEntry!==f || document.oldEntry!==f || forms.oldID!==f) return false;
+          f.name='newEntry'; f.id='newID';
+          if (forms.oldEntry || forms.oldID || document.oldEntry || forms.newID!==f ||
+              forms.newEntry!==f || document.newEntry!==f) return false;
+          f.remove(); return !forms.newEntry && !forms.newID && !document.newEntry && !forms.length;
+        } finally { f.remove() }""",
+    "formDuplicates": """const x=document.createElement('form'), y=document.createElement('form');
+        x.name=y.name='repeatedForm'; document.body.append(x,y);
+        try {
+          const group=document.repeatedForm;
+          if (!(group instanceof HTMLCollection) || group.length!==2 || group[0]!==x ||
+              group[1]!==y || document.forms.repeatedForm!==x) return false;
+          x.remove();
+          return group.length===1 && group[0]===y && document.repeatedForm===y && document.forms.repeatedForm===y;
+        } finally { x.remove(); y.remove() }""",
+    "formCollisions": """const f=document.createElement('form'); f.name='item'; f.id='length';
+        const forms=document.forms; document.body.appendChild(f);
+        try {
+          if (typeof forms.item!=='function' || forms.length!==1 || forms.namedItem('item')!==f) return false;
+          Object.defineProperty(document,'ownMarker',{value:47,configurable:true});
+          f.name='ownMarker'; void document.forms.length;
+          f.name='changedName'; return document.ownMarker===47 && document.changedName===f;
+        } finally { f.remove(); delete document.ownMarker }""",
 }
 
 

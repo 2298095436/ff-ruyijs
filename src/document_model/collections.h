@@ -44,7 +44,8 @@ enum class CollectionIteration : int32_t { Values = 0, Keys = 1, Entries = 2 };
 enum class CollectionKind : uint8_t { NodeList, HTMLCollection, TokenList, AttributeMap };
 enum class CollectionFilter : uint8_t { None, Children, TagName, ClassNames, Name, TagNameNS,
                                         LinkHref, AnchorName, TableRows, TableBodies, TableCells,
-                                        SelectOptions, FormControls, RadioGroup, All, AllNamed, WindowNamed };
+                                        SelectOptions, FormControls, RadioGroup, All, AllNamed, WindowNamed,
+                                        DocumentForms, SelectedOptions };
 
 struct CollectionRecord {
   CollectionKind kind = CollectionKind::NodeList;

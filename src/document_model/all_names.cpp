@@ -31,7 +31,8 @@ bool StaleCollection(State& state, JS::HandleObject object, CollectionRecord& re
   if (record.stale) return true;
   JSContext* cx = state.cx;
   JSAutoRealm realm(cx, object);
-  if (record.filter == CollectionFilter::FormControls && !StaleFormNames(state, object)) return false;
+  if ((record.filter == CollectionFilter::FormControls || record.filter == CollectionFilter::DocumentForms) &&
+      !StaleFormNames(state, object)) return false;
   JS::ObjectOpResult removed;
   for (size_t index = 0; index < record.materialized; ++index)
     if (!JS_DeleteElement(cx, object, uint32_t(index), removed) || !removed.ok()) return false;

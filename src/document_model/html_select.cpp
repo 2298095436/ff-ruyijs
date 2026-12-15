@@ -30,7 +30,7 @@ bool Option(JSContext* cx, unsigned argc, JS::Value* vp) {
   if ((!text.empty() && !state.Check(state.model.SetTextContent(key, text))) ||
       (hasValue && !state.Check(state.model.SetAttribute(key, u"value", value))) ||
       (defaultSelected && !state.Check(state.model.SetAttribute(key, u"selected", u""))) ||
-      !state.Check(state.model.SetOptionSelected(key, selected))) return false;
+      !state.Check(state.model.InitializeOption(key, selected))) return false;
   return trace.Finish(true);
 }
 }

@@ -6,6 +6,7 @@
 
 namespace ruyijs::document_model {
 namespace {
+constexpr int8_t kHtmlDocument = 2;
 Wrapper* FormObject(JS::HandleObject object) {
   auto* entry = static_cast<Wrapper*>(JS::GetReservedSlot(object, 0).toPrivate());
   if (!entry || entry->dead || !entry->owner || entry->owner->syncing) return nullptr;
@@ -16,7 +17,8 @@ Wrapper* FormObject(JS::HandleObject object) {
     NodeSnapshot node;
     if (entry->owner->model.Inspect(entry->key, &node, Model::kInspectNames).code != ErrorCode::None)
       return nullptr;
-    entry->isForm = !std::strcmp(node.interface_name, "HTMLFormElement");
+    entry->isForm = node.kind == NodeKind::Document && node.document_mode == DocumentMode::Html
+        ? kHtmlDocument : int(!std::strcmp(node.interface_name, "HTMLFormElement"));
   }
   return entry->isForm ? entry : nullptr;
 }
@@ -26,7 +28,15 @@ bool FormResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* 
   if (id.isSymbol()) return true;
   auto* entry = FormObject(object);
   if (!entry) return true;
-  if (!FormCollection(*entry->owner, entry->key)) return false;
+  if (entry->isForm == kHtmlDocument) {
+    if (id.isInt()) return true;
+    JS::RootedObject proto(cx);
+    bool inherited = false;
+    if (!JS_GetPrototype(cx, object, &proto) ||
+        (proto && !JS_HasPropertyById(cx, proto, id, &inherited))) return false;
+    if (inherited) return true;
+    if (!FormCollection(*entry->owner, entry->key, CollectionFilter::DocumentForms, u"form")) return false;
+  } else if (!FormCollection(*entry->owner, entry->key)) return false;
   // Inspecting this exact id must not recursively enter the resolve hook.
   entry->owner->syncing = true;
   bool ok = JS_HasOwnPropertyById(cx, object, id, resolved);
@@ -35,7 +45,10 @@ bool FormResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* 
 }
 bool FormEnumerate(JSContext*, JS::HandleObject object, JS::MutableHandleIdVector, bool) {
   auto* entry = FormObject(object);
-  return !entry || FormCollection(*entry->owner, entry->key);
+  if (!entry) return true;
+  return entry->isForm == kHtmlDocument
+      ? FormCollection(*entry->owner, entry->key, CollectionFilter::DocumentForms, u"form") != nullptr
+      : FormCollection(*entry->owner, entry->key) != nullptr;
 }
 Collection* FormCollection(State& state, NodeKey form, CollectionFilter filter, DomStringView name) {
   const auto kind = filter == CollectionFilter::RadioGroup ? CollectionKind::NodeList : CollectionKind::HTMLCollection;

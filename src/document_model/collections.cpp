@@ -286,8 +286,12 @@ bool Collect(State& state, CollectionRecord& record) {
         if (!state.Check(model.FormNodes(record.scope, nullptr, &nodes))) return false;
       } else if (record.filter == CollectionFilter::Children) {
         if (!state.Check(model.ChildrenElements(record.scope, &nodes))) return false;
-      } else if (record.filter == CollectionFilter::TagName ||
-                 record.filter == CollectionFilter::SelectOptions) {
+      } else if (record.filter == CollectionFilter::SelectOptions ||
+                 record.filter == CollectionFilter::SelectedOptions) {
+        if (!state.Check(model.SelectNodes(record.scope,
+                record.filter == CollectionFilter::SelectedOptions, &nodes))) return false;
+      } else if (record.filter == CollectionFilter::DocumentForms ||
+                 record.filter == CollectionFilter::TagName) {
         if (!state.Check(model.Query(record.scope, QueryKind::TagName, record.argument, &nodes)))
           return false;
       } else if (record.filter == CollectionFilter::ClassNames) {
@@ -358,6 +362,7 @@ bool MaterializeCollection(State& state, JS::HandleObject object, CollectionReco
   }
   record.materialized = count;
   if (record.filter == CollectionFilter::FormControls) return MaterializeForm(state, object, record);
+  if (record.filter == CollectionFilter::DocumentForms) return MaterializeDocumentForms(state, object, record);
   if (record.filter == CollectionFilter::All) return MaterializeAllNames(state, object, record);
   if (record.kind == CollectionKind::AttributeMap) return MaterializeAttributeNames(state, object, record);
   return true;

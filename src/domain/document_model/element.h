@@ -67,6 +67,7 @@ class Element : public Node {
     const auto typed = NextSvgViewBox({}, key, replacement, nullptr);
     RefreshSvgPoints({}, key, replacement, nullptr); ForgetSvgLength({}, key);
     attributes_.push_back(Attribute{key, std::move(replacement), DomString{}, DomString{}, key});
+    if (key == u"selected") initial_selection_.reset();
     ++attribute_names_revision_;
     svg_view_box_ = typed;
   }
@@ -74,6 +75,7 @@ class Element : public Node {
     DomString key = tag_name_.folds_case() ? ascii_lower(name) : DomString(name);
     auto it = std::find_if(attributes_.begin(), attributes_.end(), [&](const auto& v) { return v.name == key; });
     if (it != attributes_.end()) {
+      if (it->namespace_uri.empty() && it->local_name == u"selected") initial_selection_.reset();
       RemoveSvgViewBox(it->namespace_uri, it->local_name); RemoveSvgPoints(it->namespace_uri, it->local_name);
       ForgetSvgLength(it->namespace_uri, it->local_name); attributes_.erase(it);
       ++attribute_names_revision_;
@@ -121,14 +123,17 @@ class Element : public Node {
       }
     const auto typed = NextSvgViewBox(ns, stored_local, replacement, nullptr);
     RefreshSvgPoints(ns, stored_local, replacement, nullptr); ForgetSvgLength(ns, stored_local);
+    const bool selected = ns.empty() && stored_local == u"selected";
     attributes_.push_back(Attribute{std::move(stored_name), std::move(replacement),
                                     std::move(ns), std::move(stored_prefix), std::move(stored_local)});
+    if (selected) initial_selection_.reset();
     ++attribute_names_revision_;
     svg_view_box_ = typed;
   }
   void remove_attribute_ns16(DomStringView namespace_uri, DomStringView local) {
     for (auto it = attributes_.begin(); it != attributes_.end(); ++it)
       if (it->namespace_uri == namespace_uri && it->local_name == local) {
+        if (namespace_uri.empty() && local == u"selected") initial_selection_.reset();
         RemoveSvgViewBox(it->namespace_uri, it->local_name); RemoveSvgPoints(it->namespace_uri, it->local_name);
         ForgetSvgLength(it->namespace_uri, it->local_name); attributes_.erase(it);
         ++attribute_names_revision_; return;
@@ -141,10 +146,14 @@ class Element : public Node {
   uint64_t attribute_names_revision() const noexcept { return attribute_names_revision_; }
   // Public ruyijs control state is independent of attributes and resets on clone.
   bool option_selected() const {
-    return selected_override_.value_or(get_attribute16(u"selected").has_value());
+    if (selected_override_) return *selected_override_;
+    if (initial_selection_) return *initial_selection_;
+    return has_attribute_ns16({}, u"selected");
   }
+  // Constructor selectedness, unlike an IDL .selected write, is not dirty.
+  void initialize_option_selected(bool value) noexcept { initial_selection_ = value; }
   void set_option_selected(bool value) noexcept { selected_override_ = value; }
-  void reset_option_selected() noexcept { selected_override_.reset(); }
+  void reset_option_selected() noexcept { selected_override_.reset(); initial_selection_.reset(); }
   bool select_explicitly_empty() const noexcept { return select_explicitly_empty_; }
   void set_select_explicitly_empty(bool value) noexcept { select_explicitly_empty_ = value; }
   InputCheckState& input_check_state() noexcept { return input_check_; }
@@ -233,6 +242,7 @@ class Element : public Node {
   std::vector<Attribute> attributes_;
   uint64_t attribute_names_revision_ = 1;
   std::optional<bool> selected_override_;
+  std::optional<bool> initial_selection_;
   bool select_explicitly_empty_ = false;
   InputCheckState input_check_;
   std::optional<DomString> input_value_;

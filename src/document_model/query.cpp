@@ -1,4 +1,5 @@
 #include "document_model/collections.h"
+#include "document_model/html_form.h"
 
 #include "document_model/state.h"
 #include "js/Object.h"
@@ -30,8 +31,13 @@ static bool CollectionObject(State& state, CollectionKind kind, NodeKey scope,
   JS::RootedValue value(state.cx);
   {
     JSAutoRealm realm(state.cx, state.page);
-    Collection* entry = state.FindCollection(kind, scope, filter, argument);
-    if (!entry) entry = state.NewCollection(kind, scope, filter, argument, true);
+    // Document name materialization looks up properties on the document itself.
+    // Use the same resolve guard for the getter and for document[name].
+    Collection* entry = filter == CollectionFilter::DocumentForms
+        ? FormCollection(state, scope, filter, argument)
+        : state.FindCollection(kind, scope, filter, argument);
+    if (!entry && filter != CollectionFilter::DocumentForms)
+      entry = state.NewCollection(kind, scope, filter, argument, true);
     if (!entry || !state.SyncCollections()) return false;
     value.setObject(*entry->object);
   }
@@ -105,7 +111,8 @@ static bool DocumentGet(JSContext* cx, unsigned argc, JS::Value* vp) {
   const CollectionFilter tag = CollectionFilter::TagName;
   switch (DocumentField(FunctionSlot(args))) {
     case Forms:
-      return CollectionObject(state, CollectionKind::HTMLCollection, entry->key, tag, u"form", args.rval());
+      return CollectionObject(state, CollectionKind::HTMLCollection, entry->key,
+                              CollectionFilter::DocumentForms, u"form", args.rval());
     case Images:
       return CollectionObject(state, CollectionKind::HTMLCollection, entry->key, tag, u"img", args.rval());
     case Scripts:

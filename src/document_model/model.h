@@ -525,6 +525,9 @@ class Model final {
 
   Status AttributeTokens(NodeKey element, DomStringView name, std::vector<DomString>* result) const noexcept;
   Status OptionSelected(NodeKey, bool* result) const noexcept;
+  Status OptionIndex(NodeKey, int32_t* result) const noexcept;
+  Status SelectNodes(NodeKey, bool selected, std::vector<NodeKey>* result) const noexcept;
+  Status InitializeOption(NodeKey, bool selected) noexcept;
   Status SetOptionSelected(NodeKey, bool value) noexcept;
   Status SelectIndex(NodeKey, int32_t* result) const noexcept;
   Status SetSelectIndex(NodeKey, int32_t value) noexcept;
