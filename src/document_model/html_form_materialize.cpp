@@ -29,8 +29,15 @@ bool ClearGenerated(State& state, JS::HandleObject target, JS::HandleObject cach
 bool Put(State& state, JS::HandleObject target, JS::HandleObject cache, JS::HandleId id,
          JS::HandleValue value, bool inherited) {
   bool exists = false;
-  if (!(inherited ? JS_HasPropertyById(state.cx, target, id, &exists)
-                  : JS_HasOwnPropertyById(state.cx, target, id, &exists))) return false;
+  // The target can be resolving this exact id. Inspect its prototype
+  // separately so SpiderMonkey's recursion guard cannot hide a method.
+  if (inherited) {
+    JS::RootedObject prototype(state.cx);
+    if (!JS_GetPrototype(state.cx, target, &prototype) ||
+        (prototype && !JS_HasPropertyById(state.cx, prototype, id, &exists))) return false;
+    if (exists) return true;
+  }
+  if (!JS_AlreadyHasOwnPropertyById(state.cx, target, id, &exists)) return false;
   if (exists) return true;
   return JS_DefinePropertyById(state.cx, target, id, value, id.isInt() ? JSPROP_ENUMERATE : JSPROP_READONLY) &&
       JS_DefinePropertyById(state.cx, cache, id, value, JSPROP_ENUMERATE);
@@ -88,7 +95,8 @@ bool MaterializeDocumentForms(State& state, JS::HandleObject collection, Collect
       if (!group) return false;
       value.setObject(*group->object);
     }
-    if (!Put(state, document, byName, id, value, true)) return false;
+    // HTMLDocument overrides inherited properties; HTMLCollection does not.
+    if (!Put(state, document, byName, id, value, false)) return false;
   }
   return true;
 }

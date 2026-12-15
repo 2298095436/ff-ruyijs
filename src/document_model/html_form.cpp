@@ -30,11 +30,6 @@ bool FormResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* 
   if (!entry) return true;
   if (entry->isForm == kHtmlDocument) {
     if (id.isInt()) return true;
-    JS::RootedObject proto(cx);
-    bool inherited = false;
-    if (!JS_GetPrototype(cx, object, &proto) ||
-        (proto && !JS_HasPropertyById(cx, proto, id, &inherited))) return false;
-    if (inherited) return true;
     if (!FormCollection(*entry->owner, entry->key, CollectionFilter::DocumentForms, u"form")) return false;
   } else if (!FormCollection(*entry->owner, entry->key)) return false;
   // Inspecting this exact id must not recursively enter the resolve hook.

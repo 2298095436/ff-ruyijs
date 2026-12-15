@@ -121,6 +121,12 @@ CASES = {
           x.remove();
           return group.length===1 && group[0]===y && document.repeatedForm===y && document.forms.repeatedForm===y;
         } finally { x.remove(); y.remove() }""",
+    "documentOverrides": """const forms=document.forms, f=document.createElement('form');
+        f.name='forms'; document.body.appendChild(f);
+        try {
+          if (document.forms!==f || forms.namedItem('forms')!==f) return false;
+          f.remove(); return document.forms===forms && !forms.length;
+        } finally { f.remove() }""",
     "formCollisions": """const f=document.createElement('form'); f.name='item'; f.id='length';
         const forms=document.forms; document.body.appendChild(f);
         try {
