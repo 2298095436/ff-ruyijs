@@ -333,6 +333,13 @@ bool RunSession(JSContext* cx, const SessionOptions& session, js::cli::OptionPar
   ResourceControl resourceControl(cx, resources->Resources());
   ConsoleControl consoleControl(cx, main->console->log());
   PageLoad pageLoad(cx, checkpoint, *top, resources->Resources(), *scheduling, *frames);
+  errors.SetRejectionSink([](void* context, JS::HandleObject promise, JS::HandleValue reason) {
+    return static_cast<PageLoad*>(context)->ReportRejection(promise, reason);
+  }, &pageLoad);
+  struct RejectionBinding {
+    ExceptionCapture& capture;
+    ~RejectionBinding() { capture.SetRejectionSink(nullptr, nullptr); }
+  } rejectionBinding{errors};
   // The parser's speculative script/style preloads share this one transport.
   pageLoad.SetTransport(*asyncHttp);
   struct ScriptPortBinding {

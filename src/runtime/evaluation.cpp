@@ -179,13 +179,14 @@ bool ToUTF8(JSContext* cx, JS::HandleString input, std::string* output) {
 bool Evaluate(JSContext* cx, JS::HandleObject page, JS::HandleString code,
               const char* filename, Checkpoint checkpoint,
               JS::MutableHandleValue value, bool* success, const EvalOptions& evalOptions,
-              const char* introduction, bool host, bool fullParse) {
+              const char* introduction, bool host, bool fullParse, ClassicScriptFailure* failure) {
   execution_scheduling::BeginPageOperation(cx, page);
   JS::AutoStableStringChars characters(cx);
   if (!characters.initTwoByte(cx, code)) return false;
   {
     JSAutoRealm realm(cx, page);
     JS::CompileOptions options(cx);
+    if (failure && failure->muted) options.setMutedErrors(true);
     // A script run synchronously for a page script (a DOM-inserted inline
     // script) names that caller, as the donor ScriptLoader does: the stack
     // then reads "<url> line <n> > injectedScript".
@@ -210,6 +211,15 @@ bool Evaluate(JSContext* cx, JS::HandleObject page, JS::HandleString code,
     if (script && host) browser_environment::MarkHostScript(script);
     *success = script && JS_ExecuteScript(cx, script, value);
     if (!*success) {
+      if (failure && !host && JS_IsExceptionPending(cx) && !JS_IsThrowingOutOfMemory(cx)) {
+        JS::ExceptionStack exception(cx);
+        if (JS::StealPendingExceptionStack(cx, &exception)) {
+          failure->error = exception.exception();
+          failure->stack = exception.stack();
+          failure->captured = true;
+          JS::SetPendingExceptionStack(cx, exception);
+        }
+      }
       CaptureOperationFailure(cx);
       value.setUndefined();
     }

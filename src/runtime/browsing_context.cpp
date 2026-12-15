@@ -839,6 +839,11 @@ void Frames::SetApiMonitor(ApiMonitor* monitor) {
   for (const auto& child : children_) BindApiMonitor(*child, monitor);
   for (const auto& child : retired_) BindApiMonitor(*child, monitor);
 }
+BrowsingContext* Frames::FindLiveGlobal(JSObject* global) const {
+  for (const auto& child : children_)
+    if (child->page.get() == global) return child.get();
+  return nullptr;
+}
 BrowsingContext* Frames::FindDocument(const document_model::Realm& document) const {
   for (const auto& context : children_)
     if (context->document.get() == &document) return context.get();

@@ -180,7 +180,7 @@ def generate(donor, root, directory):
                  "    JS::PromiseRejectionHandlingState state, void* data) {")
     source = replace_once(
         source, rejection, rejection + "\n"
-        "  if (ruyijs::CapturePromiseRejection(cx, promise, state)) return;")
+        "  if (ruyijs::CapturePromiseRejection(cx, promise, state, mutedErrors)) return;")
     generated_js = directory / "js.cpp"
     # ``newline="\n"`` is rejected by the Windows text layer (EINVAL).  The
     # generated source already uses LF, so disable translation explicitly.

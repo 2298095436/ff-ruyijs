@@ -9,6 +9,7 @@
 namespace js::cli { class OptionParser; }
 
 namespace ruyijs {
+struct ClassicScriptFailure;
 using EvalOptions = ruyijs::domain::runtime_context::EvalOptions;
 using Checkpoint = void (*)(JSContext*);
 // One Context session: the private pipe it serves and how it runs. A
@@ -70,7 +71,8 @@ JSObject* CreatePage(JSContext* cx, JS::HandleObject sameOrigin = nullptr);
 bool Evaluate(JSContext* cx, JS::HandleObject page, JS::HandleString code,
               const char* filename, Checkpoint checkpoint,
               JS::MutableHandleValue value, bool* success, const EvalOptions& options = {},
-              const char* introduction = nullptr, bool host = false, bool fullParse = false);
+              const char* introduction = nullptr, bool host = false, bool fullParse = false,
+              ClassicScriptFailure* failure = nullptr);
 // Compiles and runs a host target expression in the current realm, marked as host code.
 bool EvaluateHostExpression(JSContext* cx, const char* filename, const char16_t* chars, size_t length,
                             JS::MutableHandleValue value);

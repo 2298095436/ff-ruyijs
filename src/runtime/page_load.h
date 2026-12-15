@@ -54,6 +54,7 @@ class PageLoad final {
       JS::HandleObject, const document_model::FormSubmission&);
   bool Request(JS::HandleObject request, JS::MutableHandleValue result);
   uint64_t DocumentGeneration() const { return documentGeneration_; }
+  bool ReportRejection(JS::HandleObject promise, JS::HandleValue reason);
   bool ConfigureCrypto(JS::HandleObject request, bool frozen, JS::MutableHandleValue result) {
     return cryptoReplay_.Configure(cx_, request, frozen, result);
   }
@@ -253,6 +254,7 @@ class PageLoad final {
   // document still being parsed stops at the next script once a newer
   // navigation started, as Firefox stops the current load.
   uint64_t ticket_ = 0;
+  bool reportingClassicError_ = false;
   // Successful top-level BeginLoad calls only, independent of navigation
   // requests (which can be canceled or return no content).
   uint64_t documentGeneration_ = 0;

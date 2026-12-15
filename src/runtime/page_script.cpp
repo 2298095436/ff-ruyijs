@@ -3,6 +3,8 @@
 #include "runtime/browsing_context.h"
 #include "runtime/exception_capture.h"
 #include "runtime/module_session.h"
+#include "browser_environment/environment.h"
+#include "browser_environment/model.h"
 #include "document_model/realm.h"
 #include "interaction/realm.h"
 #include "execution_scheduling/realm.h"
@@ -11,6 +13,8 @@
 #include "domain/document_model/script_state.h"
 #include "jsapi.h"
 #include "js/CharacterEncoding.h"
+#include "js/ErrorReport.h"
+#include "js/Exception.h"
 #include "js/Realm.h"
 #include "js/String.h"
 #include "js/Promise.h"
@@ -217,10 +221,43 @@ bool PageLoad::Execute(Owners& owners, JS::HandleObject script, JS::HandleString
   JS::RootedValue sourceAttribute(cx);
   if (!owners.document.ScriptAttribute(script, u"src", &sourceAttribute)) return false;
   const bool fullParse = ClaimFullParse(owners, sourceAttribute.isNull() ? 0 : JS_GetStringLength(code));
+  ClassicScriptFailure failure(cx);
+  if (!sourceAttribute.isNull()) {
+    JS::RootedValue origin(cx);
+    if (!owners.environment.Origin(&origin)) return false;
+    JS::RootedString text(cx, origin.isString() ? origin.toString() : nullptr);
+    std::string current;
+    if (text && !ToUTF8(cx, text, &current)) return false;
+    browser_environment::OriginValue source;
+    failure.muted = !browser_environment::Model::ReadUrlOrigin(filename, &source) ||
+        current.empty() || current == "null" || source.text() != current;
+  }
   if (!owners.document.CurrentScript(&previous) || !owners.document.SetCurrentScript(script) ||
       !Evaluate(cx, owners.page, code, filename.c_str(), NoCheckpoint, &value, &ok, position,
-                introduction, false, fullParse))
+                introduction, false, fullParse, &failure))
     return false;
+  if (failure.captured && !reportingClassicError_ &&
+      owners.document.ScriptGeneration() == generation && !scheduling_.Retired(owners.page)) {
+    JSAutoRealm realm(cx, owners.page);
+    std::string message = "Script error.";
+    int32_t line = 0, column = 0;
+    if (!failure.muted) {
+      JS::ExceptionStack exception(cx, failure.error, failure.stack);
+      JS::ErrorReportBuilder report(cx);
+      if (!report.init(cx, exception, JS::ErrorReportBuilder::NoSideEffects)) return false;
+      const char* description = report.toStringResult().c_str();
+      message = description ? description : "Uncaught exception";
+      line = int32_t(report.report()->lineno);
+      column = int32_t(report.report()->column.oneOriginValue());
+    } else {
+      failure.error.setNull();
+    }
+    reportingClassicError_ = true;
+    const bool fired = owners.events.FireError(owners.page, failure.error, message.c_str(),
+        failure.muted ? "" : filename.c_str(), line, column);
+    reportingClassicError_ = false;
+    if (!fired && JS_IsExceptionPending(cx)) CaptureOperationFailure(cx);
+  }
   if(phase==2)checkpoint_(cx);
   if(JS_IsExceptionPending(cx))CaptureOperationFailure(cx);
   if(owners.document.ScriptGeneration()==generation && !owners.document.SetCurrentScript(previous))return false;

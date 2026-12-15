@@ -9,6 +9,7 @@
 #include "interaction/event_creation.h"
 #include "interaction/runtime_event.h"
 #include "js/Array.h"
+#include "js/CharacterEncoding.h"
 #include "js/Object.h"
 #include "js/PropertyAndElement.h"
 #include "js/Realm.h"
@@ -138,8 +139,10 @@ bool Realm::FireError(JS::HandleObject target, JS::HandleValue error,
   JSContext* cx = state.cx;
   JSAutoRealm realm(cx, state.page);
   JS::RootedObject init(cx, JS_NewPlainObject(cx));
-  JS::RootedString messageValue(cx, JS_NewStringCopyZ(cx, message ? message : ""));
-  JS::RootedString filenameValue(cx, JS_NewStringCopyZ(cx, filename ? filename : ""));
+  const char* text = message ? message : "";
+  const char* file = filename ? filename : "";
+  JS::RootedString messageValue(cx, JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(text, std::strlen(text))));
+  JS::RootedString filenameValue(cx, JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(file, std::strlen(file))));
   JS::RootedValue errorValue(cx, error);
   if (!init || !messageValue || !filenameValue || !JS_WrapValue(cx, &errorValue) ||
       !JS_DefineProperty(cx, init, "message", messageValue, JSPROP_ENUMERATE) ||
@@ -152,6 +155,19 @@ bool Realm::FireError(JS::HandleObject target, JS::HandleValue error,
       !JS_DefineProperty(cx, init, "composed", false, JSPROP_ENUMERATE)) return false;
   return FireRuntimeEvent(state, target, "ErrorEvent", "error", Iface::Error,
                           Kind::Error, init, nullptr, -1, true, allowed);
+}
+
+bool Realm::FireUnhandledRejection(JS::HandleObject target, JS::HandleObject promise,
+                                    JS::HandleValue reason) {
+  State& state = *state_;
+  JSContext* cx = state.cx;
+  JSAutoRealm realm(cx, state.page);
+  JS::RootedObject init(cx, JS_NewObjectWithGivenProto(cx, nullptr, nullptr));
+  if (!init || !JS_DefineProperty(cx, init, "promise", promise, JSPROP_ENUMERATE) ||
+      !JS_DefineProperty(cx, init, "reason", reason, JSPROP_ENUMERATE) ||
+      !JS_DefineProperty(cx, init, "cancelable", true, JSPROP_ENUMERATE)) return false;
+  return FireRuntimeEvent(state, target, "PromiseRejectionEvent", "unhandledrejection",
+                          Iface::PromiseRejection, Kind::PromiseRejection, init);
 }
 
 // A cookie jar write reports what changed; the Resource Network owner builds the

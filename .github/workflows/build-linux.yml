@@ -183,6 +183,7 @@ jobs:
           path: |
             ${{ runner.temp }}/skymark-form-check.json
             ${{ runner.temp }}/options-collection-check.json
+            ${{ runner.temp }}/page-exception-check.json
             ${{ runner.temp }}/document-generation-check.json
             ${{ runner.temp }}/post-reload-check.json
             ${{ runner.temp }}/dynamic-script-order-check.json

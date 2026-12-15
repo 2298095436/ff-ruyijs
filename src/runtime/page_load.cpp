@@ -1,4 +1,5 @@
 #include "runtime/secure_exposure.h"
+#include "js/GlobalObject.h"
 #include "runtime/page_load.h"
 #include "runtime/browsing_context.h"
 #include "runtime/top_level.h"
@@ -95,6 +96,16 @@ bool PageLoad::Request(JS::HandleObject request, JS::MutableHandleValue result) 
   if (!owners.environment.CommitNavigation(url, false) ||
       !ConfigureSecureExposure(active)) return false;
   return Load(owners, url, markup, result, &order);
+}
+bool PageLoad::ReportRejection(JS::HandleObject promise, JS::HandleValue reason) {
+  // Finish enters the rejected promise's realm. Never forward a retired
+  // frame's failure to its replacement or to the traversable's top window.
+  JS::RootedObject page(cx_, JS::CurrentGlobalOrNull(cx_));
+  if (!page) return true;
+  auto& active = top_.Active();
+  auto* owner = active.page.get() == page.get() ? &active : frames_.FindLiveGlobal(page);
+  if (!owner || !owner->interaction || scheduling_.Retired(page)) return true;
+  return owner->interaction->FireUnhandledRejection(page, promise, reason);
 }
 bool PageLoad::ClaimFullParse(Owners& owners, size_t length) {
   constexpr size_t kFullParseBudget = 10485760;  // dom.script_loader.delazification.max_size

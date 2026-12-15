@@ -8,6 +8,15 @@
 #include "js/Value.h"
 
 namespace ruyijs {
+// Only the document script loader supplies this destination. Keep the original
+// JS exception alive after host diagnostics have consumed the pending stack.
+struct ClassicScriptFailure {
+  explicit ClassicScriptFailure(JSContext* cx) : error(cx), stack(cx) {}
+  JS::RootedValue error;
+  JS::RootedObject stack;
+  bool captured = false;
+  bool muted = false;
+};
 struct ExceptionReport {
   std::string name = "Error";
   std::string message = "JavaScript exception";
@@ -21,6 +30,7 @@ struct ExceptionReport {
 using NativeExceptionReader = bool (*)(JS::HandleObject, JS::MutableHandleString,
                                       JS::MutableHandleString);
 using ExceptionSink = bool (*)(void*, JSContext*, JS::HandleValue, JS::HandleObject);
+using RejectionSink = bool (*)(void*, JS::HandleObject, JS::HandleValue);
 bool ReadNativeException(JSContext* cx, JS::HandleObject object,
                          JS::MutableHandleString name, JS::MutableHandleString message);
 
@@ -39,7 +49,11 @@ class ExceptionCapture {
   void CapturePending();
   bool Finish(JS::MutableHandleValue value, bool* success);
   void TrackRejection(JS::HandleObject promise,
-                      JS::PromiseRejectionHandlingState state);
+                      JS::PromiseRejectionHandlingState state, bool muted = false);
+  void SetRejectionSink(RejectionSink sink, void* context) {
+    rejectionSink_ = sink;
+    rejectionContext_ = context;
+  }
   JSContext* context() const { return cx_; }
   void SetNativeExceptionReader(NativeExceptionReader reader) { nativeReader_ = reader; }
   NativeExceptionReader nativeReader() const { return nativeReader_; }
@@ -50,6 +64,9 @@ class ExceptionCapture {
   JSContext* cx_;
   ExceptionCapture* previous_;
   std::array<JS::PersistentRootedObject, kLimit> rejections_;
+  std::array<bool, kLimit> muted_{};
+  RejectionSink rejectionSink_ = nullptr;
+  void* rejectionContext_ = nullptr;
   size_t rejectionCount_ = 0;
   size_t exceptionCount_ = 0;
   bool failed_ = false;
@@ -70,6 +87,6 @@ bool CaptureOperationFailure(JSContext* cx);
 bool FormatOperationFailure(JSContext* cx, JS::MutableHandleValue value);
 bool CaptureShellException(JSContext* cx);
 bool CapturePromiseRejection(JSContext* cx, JS::HandleObject promise,
-                             JS::PromiseRejectionHandlingState state);
+                             JS::PromiseRejectionHandlingState state, bool muted = false);
 }
 #endif

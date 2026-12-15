@@ -106,14 +106,16 @@ void ExceptionCapture::CapturePending() {
 }
 
 void ExceptionCapture::TrackRejection(
-    JS::HandleObject promise, JS::PromiseRejectionHandlingState state) {
+    JS::HandleObject promise, JS::PromiseRejectionHandlingState state, bool muted) {
   size_t index = 0;
   while (index < rejectionCount_ && rejections_[index].get() != promise.get())
     ++index;
   if (state == JS::PromiseRejectionHandlingState::Handled) {
     if (index < rejectionCount_) {
-      for (size_t next = index + 1; next < rejectionCount_; ++next)
+      for (size_t next = index + 1; next < rejectionCount_; ++next) {
         rejections_[next - 1] = rejections_[next].get();
+        muted_[next - 1] = muted_[next];
+      }
       rejections_[--rejectionCount_] = nullptr;
     }
     return;
@@ -123,23 +125,33 @@ void ExceptionCapture::TrackRejection(
     Overflow("Request exceeds the 64 pending promise rejection limit");
     return;
   }
+  muted_[rejectionCount_] = muted;
   rejections_[rejectionCount_++] = promise;
 }
 
 bool ExceptionCapture::Finish(JS::MutableHandleValue value, bool* success) {
   if (JS_IsExceptionPending(cx_)) CapturePending();
-  for (size_t index = 0; index < rejectionCount_; ++index) {
-    JS::RootedObject promise(cx_, rejections_[index]);
+  // Listeners can attach handlers or reject additional promises. Remove the
+  // current entry before dispatch so mutations cannot skip the next entry.
+  size_t delivered = 0;
+  while (rejectionCount_ && delivered++ < kLimit) {
+    JS::RootedObject promise(cx_, rejections_[0]);
+    const bool muted = muted_[0];
+    TrackRejection(promise, JS::PromiseRejectionHandlingState::Handled);
     JSAutoRealm realm(cx_, promise);
     if (JS::GetPromiseState(promise) == JS::PromiseState::Rejected &&
         !JS::GetPromiseIsHandled(promise)) {
       JS::RootedValue reason(cx_, JS::GetPromiseResult(promise));
       JS::RootedObject stack(cx_, JS::GetPromiseResolutionSite(promise));
       Record(reason, stack);
+      if (!muted && rejectionSink_ && !rejectionSink_(rejectionContext_, promise, reason) &&
+          JS_IsExceptionPending(cx_)) CapturePending();
     }
-    rejections_[index] = nullptr;
   }
-  rejectionCount_ = 0;
+  if (rejectionCount_) {
+    while (rejectionCount_) rejections_[--rejectionCount_] = nullptr;
+    Overflow("Request exceeds the 64 promise rejection delivery limit");
+  }
   if (!failed_) return true;
   *success = false;
   return CreateExceptionValue(cx_, report_, value);
@@ -168,9 +180,9 @@ bool CaptureShellException(JSContext* cx) {
 }
 
 bool CapturePromiseRejection(JSContext* cx, JS::HandleObject promise,
-                             JS::PromiseRejectionHandlingState state) {
+                             JS::PromiseRejectionHandlingState state, bool muted) {
   if (!activeCapture || activeCapture->context() != cx) return false;
-  activeCapture->TrackRejection(promise, state);
+  activeCapture->TrackRejection(promise, state, muted);
   return true;
 }
 }

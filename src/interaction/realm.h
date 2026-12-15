@@ -112,6 +112,8 @@ class Realm {
                  int32_t line = 0, int32_t column = 0,
                  bool* allowed = nullptr);
   bool FireClick(JS::HandleObject target, bool* allowed);
+  bool FireUnhandledRejection(JS::HandleObject target, JS::HandleObject promise,
+                              JS::HandleValue reason);
   bool FireSubmission(JS::HandleObject target, JS::HandleObject submitter,
                       JS::HandleObject data, bool* allowed);
   // Fires a trusted MessageEvent carrying an already-structured-cloned payload.
