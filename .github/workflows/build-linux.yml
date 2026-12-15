@@ -52,12 +52,26 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           git init -q firefox
           git -C firefox remote add origin https://github.com/mozilla-firefox/firefox.git
-          for attempt in 1 2 3; do
-            git -C firefox fetch --depth 1 --no-tags origin "$sha" && break
-            sleep 30
-          done
-          git -C firefox -c checkout.workers=0 checkout -q --detach FETCH_HEAD
-          git -C firefox log -1 --format='%H %cI'
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if git -C firefox fetch --depth 1 --no-tags origin "$sha"; then
+            git -C firefox -c checkout.workers=0 checkout -q --detach "$sha"
+            test "$(git -C firefox rev-parse HEAD)" = "$sha"
+          else
+            echo "::warning::Firefox git transport unavailable; checking the pinned GitHub archive"
+            archive="$RUNNER_TEMP/firefox-$sha.tar.gz"
+            curl --fail --location --retry 2 --retry-delay 15 --connect-timeout 30 \
+              --output "$archive" "https://codeload.github.com/mozilla-firefox/firefox/tar.gz/$sha"
+            python3 - "$archive" "$sha" <<'PY'
+          import sys, tarfile
+          with tarfile.open(sys.argv[1], 'r:gz') as src:
+              first = src.next()
+              if first is None or first.name != 'firefox-' + sys.argv[2] or src.pax_headers.get('comment') != sys.argv[2]:
+                  raise SystemExit('Firefox archive does not match the pinned commit')
+          PY
+            tar -xzf "$archive" --strip-components=1 --no-same-owner -C firefox
+          fi
+          test -s firefox/js/src/configure
+          echo "Firefox source commit: $sha"
 
       # build_necko_linux.py runs on, and the wheel bundles, Python 3.14. The
       # SpiderMonkey configure and the wheel test use the distribution 3.12.
