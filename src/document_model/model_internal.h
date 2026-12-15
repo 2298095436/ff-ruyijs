@@ -91,16 +91,39 @@ struct Model::Impl {
   uint64_t tree = 1;
   // Bumped by tree changes and class-attribute changes (ClassRevision).
   uint64_t classes = 1;
+  // Document form names depend on form membership, tree order and id/name.
+  // Unclassified edits invalidate by default, including parsing and adoption.
+  uint64_t documentForms = 1;
   // Unchanged by edits of elements outside a document (ConnectedRevision).
   uint64_t connected = 0;
   // All connected changes except inline width/height-only updates. Styling
   // falls back to ConnectedRevision when selectors read the style attribute.
   uint64_t animation = 0;
-  void Touch() noexcept { ++revision; ++structure; ++tree; ++classes; ++connected; ++animation; }
+  // Reject only simple, provably form-free edits. Checking direct children is
+  // enough for text-only containers; deeper subtrees always invalidate.
+  static bool MayAffectForms(const domain::DocumentAggregate& doc,
+                             const std::vector<domain::NodeId>& roots) {
+    for (auto id : roots) {
+      const auto* node = doc.get_node(id);
+      if (!node) return true;
+      const auto* element = doc.get_element(id);
+      if (element && domain::ascii_lower(element->tag_name().local16()) == u"form") return true;
+      for (auto child : node->child_ids()) {
+        const auto* data = doc.get_node(child);
+        if (!data || data->node_type() != domain::NodeType::Text) return true;
+      }
+    }
+    return false;
+  }
+  void Touch(bool affectsForms = true) noexcept {
+    ++revision; ++structure; ++tree; ++classes; ++connected; ++animation;
+    if (affectsForms) ++documentForms;
+  }
   void TouchClass(bool in_document = true) noexcept {
     ++revision; ++structure; ++classes; if (in_document) { ++connected; ++animation; }
   }
-  void TouchAttribute(bool in_document = true) noexcept {
+  void TouchAttribute(bool in_document = true, bool affectsForms = true) noexcept {
+    if (affectsForms) ++documentForms;
     ++revision; ++structure; if (in_document) { ++connected; ++animation; }
   }
   void TouchStyle(bool in_document = true, bool affects_animation = true) noexcept {

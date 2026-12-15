@@ -254,6 +254,7 @@ class Model final {
   // attribute writes, so class-based collections and classList views stay live
   // without re-collecting on unrelated attribute writes.
   uint64_t ClassRevision() const noexcept;
+  uint64_t DocumentFormsRevision() const noexcept;
   // Per-element NamedNodeMap shape, including HTML/XML named-property rules.
   // Values are live Attr reads; unrelated nodes and value-only writes do not
   // change this revision. Missing/retired elements return zero.

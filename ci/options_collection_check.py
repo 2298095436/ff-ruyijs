@@ -121,6 +121,49 @@ CASES = {
           x.remove();
           return group.length===1 && group[0]===y && document.repeatedForm===y && document.forms.repeatedForm===y;
         } finally { x.remove(); y.remove() }""",
+    "formAttributePaths": """const forms=document.forms, f=document.createElement('form');
+        document.body.appendChild(f);
+        try {
+          f.setAttribute('NAME','firstEntry'); f.setAttributeNS(null,'id','entryId');
+          if (document.firstEntry!==f || forms.firstEntry!==f || forms.entryId!==f) return false;
+          f.setAttributeNS(null,'name','nextEntry');
+          if (document.firstEntry || forms.firstEntry || document.nextEntry!==f ||
+              forms.nextEntry!==f || forms.namedItem('nextEntry')!==f) return false;
+          f.setAttribute('data-label','changed'); f.removeAttributeNS(null,'id');
+          if (forms.entryId || document.nextEntry!==f || forms[0]!==f) return false;
+          f.toggleAttribute('name', false);
+          if (document.nextEntry || forms.nextEntry || forms.namedItem('nextEntry')) return false;
+          f.name='lastEntry'; if (document.lastEntry!==f || forms.lastEntry!==f) return false;
+          f.removeAttributeNS(null,'name');
+          return forms===document.forms && !document.lastEntry && !forms.lastEntry && forms.length===1;
+        } finally { f.remove() }""",
+    "nestedForms": """const forms=document.forms, host=document.createElement('section');
+        const box=document.createElement('div'), f=document.createElement('form');
+        f.name='nestedEntry'; box.append(f); document.body.appendChild(host);
+        try {
+          if (forms.length || document.nestedEntry) return false;
+          host.append(box);
+          if (document.nestedEntry!==f || forms.nestedEntry!==f || forms.length!==1) return false;
+          host.appendChild(document.createTextNode('text'));
+          box.setAttribute('data-key','value'); f.setAttribute('NAME','renamedEntry');
+          if (document.nestedEntry || forms.nestedEntry || document.renamedEntry!==f) return false;
+          host.textContent='clear';
+          if (forms.length || document.renamedEntry) return false;
+          host.appendChild(box);
+          if (forms[0]!==f || document.renamedEntry!==f) return false;
+          host.replaceChildren(document.createElement('span'));
+          return !forms.length && !document.renamedEntry && !forms.renamedEntry;
+        } finally { host.remove() }""",
+    "adoptedForms": """const forms=document.forms, other=document.implementation.createHTMLDocument('x');
+        const remote=other.forms, f=other.createElement('form'); f.name='movedEntry';
+        other.body.appendChild(f);
+        try {
+          if (remote.length!==1 || forms.length || document.movedEntry) return false;
+          document.body.appendChild(f);
+          if (remote.length || !forms.length || document.movedEntry!==f || forms[0]!==f) return false;
+          other.body.appendChild(f);
+          return remote[0]===f && remote.movedEntry===f && !forms.length && !document.movedEntry;
+        } finally { f.remove() }""",
     "documentOverrides": """const forms=document.forms, f=document.createElement('form');
         f.name='forms'; document.body.appendChild(f);
         try {

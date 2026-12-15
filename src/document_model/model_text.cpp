@@ -11,7 +11,7 @@ Status Model::SetNodeValue(NodeKey key, DomStringView value) noexcept {
       node.set_node_value16(DomString(value));
       State().NoteRangeData(key, 0, uint32_t(old.size()), uint32_t(value.size()));
       State().NoteData(key, &old);
-      State().Touch();
+      State().Touch(false);
     }
   });
 }
@@ -28,7 +28,7 @@ Status Model::ReplaceData(NodeKey key, uint32_t offset, uint32_t count, DomStrin
     data.replace(offset, count, value);
     State().NoteRangeData(key, offset, uint32_t(clamped), uint32_t(value.size()));
     State().NoteData(key, &old);
-    State().Touch();
+    State().Touch(false);
   });
 }
 Status Model::TextContent(NodeKey key, std::optional<DomString>* result) const noexcept {
@@ -45,8 +45,10 @@ Status Model::SetTextContent(NodeKey key, DomStringView value) noexcept {
     const bool container = node.node_type() == domain::NodeType::Element ||
                            node.node_type() == domain::NodeType::DocumentFragment;
     State().budget(container && !value.empty() ? 1 : 0, value.size(), container ? 0 : node.storage_units());
+    bool affectsForms = false;
     if (container) {
       const auto old = node.child_ids();
+      affectsForms = Impl::MayAffectForms(owner, old);
       owner.set_text_content16(key.node, value);
       for (auto child : old) State().NoteRangeRemove(key, child, 0);
       const auto added = owner.require(key.node).child_ids();
@@ -58,7 +60,7 @@ Status Model::SetTextContent(NodeKey key, DomStringView value) noexcept {
       State().NoteRangeData(key, 0, uint32_t(old.size()), uint32_t(value.size()));
       State().NoteData(key, &old);
     }
-    State().Touch();
+    State().Touch(affectsForms);
   });
 }
 }

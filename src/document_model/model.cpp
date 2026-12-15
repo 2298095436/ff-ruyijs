@@ -117,6 +117,7 @@ bool Model::IsConnected(NodeKey key) const noexcept {
   return impl_ ? impl_->IsComposedConnected(key) : false;
 }
 uint64_t Model::ClassRevision() const noexcept { return impl_ ? impl_->classes : 0; }
+uint64_t Model::DocumentFormsRevision() const noexcept { return impl_ ? impl_->documentForms : 0; }
 uint64_t Model::AttributeNamesRevision(NodeKey key) const noexcept {
   if (!impl_) return 0;
   const auto found = impl_->documents.find(key.document);

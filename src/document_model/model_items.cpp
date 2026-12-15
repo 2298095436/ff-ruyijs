@@ -139,7 +139,8 @@ Status Model::InsertItems(NodeKey target, InsertMode mode, const std::vector<Ite
       State().NoteReplace(parent_key, created, {target.node});
     else
       State().NoteInserted(parent_key, created);
-    State().Touch();
+    State().Touch(foreign || mode == InsertMode::ReplaceWith || mode == InsertMode::Detach ||
+                  Impl::MayAffectForms(owner, created));
   });
 }
 }

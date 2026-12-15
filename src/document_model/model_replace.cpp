@@ -62,7 +62,7 @@ Status Model::CommitChildListChange(ChildListChange& value) noexcept {
         if (ins_idx >= 0) State().NoteRangeInsert(value.parent, uint32_t(ins_idx), 1);
       }
     }
-    State().Touch();
+    State().Touch(value.replace || Impl::MayAffectForms(owner, value.added));
     if (value.fragment && !value.added.empty())
       State().NoteRemoved(value.node, value.added, {}, {});
     else if (value.source_parent.node && (!value.replace || value.source_parent.node != value.parent.node))

@@ -5,6 +5,13 @@
 
 namespace ruyijs::document_model {
 namespace {
+// Document form properties depend on id and name. Preserve case-insensitive
+// HTML matching, including the attribute toggle and null-namespace paths.
+bool AffectsFormNames(DomStringView name) {
+  if (name.size() != 2 && name.size() != 4) return false;
+  const auto folded = domain::ascii_lower(DomString(name));
+  return folded == u"id" || folded == u"name";
+}
 // The id index keys off getAttribute("id"). Compare that value around every
 // attribute write, including setAttributeNS, removeAttributeNS and
 // toggleAttribute, which do not go through SetAttribute.
@@ -61,7 +68,7 @@ Status Model::SetAttribute(NodeKey key, DomStringView name, DomStringView value)
     if (old && (is_style || DomStringView(*old) == value))
       State().TouchStyle(connected, !is_style || AnimationStyleChanged(*old, value));
     else if (domain::ascii_lower(DomString(name)) == u"class") State().TouchClass(connected);
-    else State().TouchAttribute(connected);
+    else State().TouchAttribute(connected, AffectsFormNames(name));
   });
 }
 Status Model::RemoveAttribute(NodeKey key, DomStringView name) noexcept {
@@ -76,7 +83,7 @@ Status Model::RemoveAttribute(NodeKey key, DomStringView name) noexcept {
     const bool connected = State().IsComposedConnected(key);
     if (!old) State().TouchStyle(connected);
     else if (domain::ascii_lower(DomString(name)) == u"class") State().TouchClass(connected);
-    else State().TouchAttribute(connected);
+    else State().TouchAttribute(connected, AffectsFormNames(name));
   });
 }
 Status Model::Attributes(NodeKey key, std::vector<AttributeSnapshot>* result) const noexcept {
@@ -171,7 +178,7 @@ Status Model::SetAttributeNS(NodeKey key, DomStringView namespace_uri, DomString
     if (old && names_revision == element.attribute_names_revision() &&
         (DomStringView(*old) == value || (namespace_uri.empty() && folded == u"style"))) State().TouchStyle(connected);
     else if (namespace_uri.empty() && domain::ascii_lower(folded) == u"class") State().TouchClass(connected);
-    else State().TouchAttribute(connected);
+    else State().TouchAttribute(connected, !namespace_uri.empty() || AffectsFormNames(folded));
   });
 }
 Status Model::RemoveAttributeNS(NodeKey key, DomStringView namespace_uri, DomStringView local) noexcept {
@@ -185,7 +192,7 @@ Status Model::RemoveAttributeNS(NodeKey key, DomStringView namespace_uri, DomStr
     const bool connected = State().IsComposedConnected(key);
     if (!old) State().TouchStyle(connected);
     else if (namespace_uri.empty() && domain::ascii_lower(DomString(local)) == u"class") State().TouchClass(connected);
-    else State().TouchAttribute(connected);
+    else State().TouchAttribute(connected, !namespace_uri.empty() || AffectsFormNames(local));
   });
 }
 Status Model::ToggleAttribute(NodeKey key, DomStringView name, bool force, bool has_force,
@@ -205,7 +212,7 @@ Status Model::ToggleAttribute(NodeKey key, DomStringView name, bool force, bool 
     State().NoteAttributes(key, name, DomStringView(), old ? &*old : nullptr);
     const bool connected = State().IsComposedConnected(key);
     if (domain::ascii_lower(DomString(name)) == u"class") State().TouchClass(connected);
-    else State().TouchAttribute(connected);
+    else State().TouchAttribute(connected, AffectsFormNames(name));
   });
 }
 }

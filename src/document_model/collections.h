@@ -90,6 +90,8 @@ inline uint64_t TargetCollectionRevision(const Model& model, const CollectionRec
           return model.TreeRevision();
         case CollectionFilter::ClassNames:
           return model.ClassRevision();
+        case CollectionFilter::DocumentForms:
+          return model.DocumentFormsRevision();
         default:
           return model.StructureRevision();
       }

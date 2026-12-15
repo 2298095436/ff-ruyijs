@@ -71,7 +71,7 @@ Status Model::Insert(NodeKey parent, NodeKey child, NodeKey before,
     if (fragment && !added.empty()) State().NoteRemoved(child, added, {}, {});
     else if (!Null(old_parent)) State().NoteRemoved(old_parent, {child.node}, previous, next);
     State().NoteInserted(parent, added);
-    State().Touch();
+    State().Touch(Impl::MayAffectForms(owner, added));
   });
 }
 Status Model::Replace(NodeKey parent, NodeKey child, NodeKey old_child,
