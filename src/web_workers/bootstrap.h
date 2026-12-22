@@ -3,6 +3,9 @@
 #include <string>
 #include <string_view>
 #include "runtime/pipe.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 namespace ruyijs::web_workers {
 inline constexpr size_t kStartupEnvironmentLimit = 1024 * 1024;
 // The lifecycle adapter transports this frame without interpreting its payload.
@@ -21,11 +24,39 @@ inline bool EncodeStartup(std::string_view url, std::string_view script, std::st
   }
   frame->append(environment);
   frame->append(script);
+#ifdef RUYIJS_KEYPATH
+  if (frame->size() <= Pipe::kMaxFrame - 8) {
+    if (auto link = keypath::WorkerParent(url)) {
+      (*frame)[2] = '5';
+      for (auto word : {link.trace, link.span})
+        for (unsigned i = 0; i < 4; ++i) frame->push_back(char(word >> (8 * i)));
+    }
+  }
+#endif
   return true;
 }
+#ifdef RUYIJS_KEYPATH
+inline keypath::Link TakeWorkerParent(std::string_view& frame) {
+  if (frame.size() < 24 || frame.substr(0, 4) != std::string_view("RW5\0", 4)) return {};
+  auto word = [data = frame.substr(frame.size() - 8)](size_t pos) {
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i)
+      value |= uint32_t(static_cast<unsigned char>(data[pos + i])) << (8 * i);
+    return value;
+  };
+  frame.remove_suffix(8);
+  return {word(0), word(4)};
+}
+#endif
 inline bool DecodeStartup(std::string_view frame, std::string* url, std::u16string* name,
                           std::string_view* script, std::string_view* environment) {
+#ifdef RUYIJS_KEYPATH
+  const bool valid = frame.substr(0, 4) == std::string_view("RW4\0", 4) ||
+                     frame.substr(0, 4) == std::string_view("RW5\0", 4);
+  if (frame.size() < 16 || frame.size() > Pipe::kMaxFrame || !valid)
+#else
   if (frame.size() < 16 || frame.size() > Pipe::kMaxFrame || frame.substr(0, 4) != std::string_view("RW4\0", 4))
+#endif
     return false;
   uint32_t length = 0, units = 0, environmentLength = 0;
   for (unsigned index = 0; index < 4; ++index) {

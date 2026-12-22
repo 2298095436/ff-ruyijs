@@ -15,6 +15,7 @@ from donor import Donor
 import compression_native
 from generate import generate
 import image_native
+from keypath import engine_units
 import product_sources
 import sanitizer_data
 from provenance import write_if_changed
@@ -71,13 +72,19 @@ def main():
     sanitizer_data.prepare(donor.src, directory)
     for header in (root / "tools/generated").glob("*.h"):
         write_if_changed(directory / header.name, header.read_text(encoding="utf-8"), encoding="utf-8")
-    sources = [shell] + [path for path, _ in product_sources.sources(root)]
+    sources = [shell] + [path for path, _ in product_sources.sources(root)
+                         if not path.name.startswith("keypath")]
     objects = [path for path in donor.objects() if path.name != "Unified_cpp_js_src_shell0.o"]
     output = cmake_list("RUYIJS_SOURCES", sources)
     output += cmake_list("DONOR_OBJECTS", objects)
     output += cmake_list("DONOR_LIBRARIES", donor.libraries())
     output += cmake_list("DONOR_LINK_FLAGS", donor.flags("COMPUTED_LDFLAGS") + donor.flags("OS_LIBS"))
     output += cmake_list("DONOR_SOURCE", [donor.src])
+    probes = engine_units(donor, directory / "keypath")
+    output += cmake_list("KEYPATH_ENGINE", [unit for unit, _ in probes])
+    for unit, flags in probes:
+        output += cmake_list("KEYPATH_FLAGS", flags)
+        output += f'set_source_files_properties("{unit}" PROPERTIES COMPILE_OPTIONS "${{KEYPATH_FLAGS}}")\n'
     write_if_changed(directory / "sources.cmake", output, encoding="utf-8")
     write_if_changed(directory / "foreign.cmake", foreign_cmake(root), encoding="utf-8")
     print(f"Prepared {len(sources)} Linux translation units")

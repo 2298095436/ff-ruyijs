@@ -1,6 +1,9 @@
 #ifndef _WIN32
 #include "web_workers/process.h"
 #include "runtime/transport_partition.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath_sink.h"
+#endif
 
 #include <cerrno>
 #include <cstdint>
@@ -99,7 +102,15 @@ StartResult Process::Start(std::wstring_view executable, std::string initial, Wo
 #if defined(__linux__)
     // glibc 2.34+: close every descriptor above stderr in the child, which is
     // what POSIX_SPAWN_CLOEXEC_DEFAULT with inherited stdio does on Darwin.
+#ifdef RUYIJS_KEYPATH
+    int firstClosed = STDERR_FILENO + 1;
+    if (int fd = keypath::WorkerDescriptor(); fd >= 0 &&
+        posix_spawn_file_actions_adddup2(&actions, fd, keypath::kChildFd) == 0)
+      firstClosed = keypath::kChildFd + 1;
+    bool armed = posix_spawn_file_actions_addclosefrom_np(&actions, firstClosed) == 0;
+#else
     bool armed = posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) == 0;
+#endif
 #else
     bool armed = posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO) == 0 &&
                  posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO) == 0 &&

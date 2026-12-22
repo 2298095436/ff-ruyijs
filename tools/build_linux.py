@@ -129,8 +129,9 @@ def main():
     # Ninja finishes independent translation units after an error, preserving
     # useful compiler-cache entries and reporting all diagnostics in one run.
     subprocess.run(["cmake", "--build", str(build), "--parallel", str(args.jobs), "--", "-k", "0"], check=True)
-    subprocess.run(["strip", "--strip-debug", str(root / "dist/js")], check=True)
-    subprocess.run([str(root / "dist/js"), "--version"], check=True)
+    for shell in ("js", "js-keypath"):
+        subprocess.run(["strip", "--strip-debug", str(root / "dist" / shell)], check=True)
+        subprocess.run([str(root / "dist" / shell), "--version"], check=True, timeout=20)
     return 0
 
 

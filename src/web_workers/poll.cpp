@@ -79,6 +79,9 @@ bool Poll(JSContext* cx, unsigned argc, JS::Value* vp) {
   }
   bool ok = true;
   if (target) {
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope serviceScope(UnwrapService(frame));
+#endif
     JS::RootedValue data(cx);
     if (!frame.empty() && frame[0] == kServiceRequest) {
       auto* record = Record(target);

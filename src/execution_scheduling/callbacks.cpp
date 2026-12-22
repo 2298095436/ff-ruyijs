@@ -60,6 +60,9 @@ void TraceHandler(JSContext* cx, const TaskSnapshot& task, uint32_t handle,
   std::fflush(stderr);
 }
 }  // namespace
+#ifdef RUYIJS_KEYPATH
+const char* TraceTaskKind(Kind kind) { return KindName(kind); }
+#endif
 void State::CheckpointJobs() {
   TaskTrace trace(cx, "checkpoint");
   checkpoint(cx);
@@ -81,8 +84,16 @@ static bool EvaluateHandler(JSContext* cx, JS::HandleString code, JS::MutableHan
   JS::CompileOptions options(cx);
   options.setFileAndLine("ruyijs:timer", 1);
   JS::SourceText<char16_t> source;
+#ifdef RUYIJS_KEYPATH
+  if (!source.init(cx, characters.twoByteChars(), characters.length(), JS::SourceOwnership::Borrowed))
+    return false;
+  JS::RootedScript compiled(cx, JS::Compile(cx, options, source));
+  keypath::Scope timerScope(keypath::Script(compiled, "ruyijs:timer", keypath::Current()));
+  return compiled && JS_ExecuteScript(cx, compiled, result);
+#else
   return source.init(cx, characters.twoByteChars(), characters.length(), JS::SourceOwnership::Borrowed) &&
          JS::Evaluate(cx, options, source, result);
+#endif
 }
 void State::Invoke(const TaskSnapshot& task) {
   TaskTrace trace(cx, "callback", task.id);
@@ -106,6 +117,9 @@ void State::Invoke(const TaskSnapshot& task) {
     JS::RootedObject home(cx, callback->global ? callback->global : page.get());
     JSAutoRealm realm(cx, home);
     JS::RootedValue handler(cx, callback->handler), result(cx);
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope keypathCallback(callback->parent, KindName(task.kind));
+#endif
     if (trace.enabled()) TraceHandler(cx, task, callback->publicHandle, handler);
     bool ok;
     if (handler.isString()) {
@@ -128,6 +142,9 @@ void State::Invoke(const TaskSnapshot& task) {
       TraceNativeFailure(cx, __FILE__, __LINE__, handler);
       CaptureOperationFailure(cx); JS_ClearPendingException(cx);
     }
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope checkpointScope({});
+#endif
     CheckpointJobs();
   }
   callback->running = false;

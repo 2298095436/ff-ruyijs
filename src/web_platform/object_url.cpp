@@ -1,4 +1,7 @@
 #include "web_platform/state.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "web_platform/object_url_store.h"
 #include "web_platform/object_url_remote.h"
 #include "jsapi.h"
@@ -57,6 +60,16 @@ bool CreateObjectUrl(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (!ObjectUrlOrigin(state, &origin)) return false;
   url = "blob:" + origin + "/";
   if (!Uuid(cx, &url) || !Value(cx, url, args.rval())) return false;
+#ifdef RUYIJS_KEYPATH
+  auto parent = keypath::Current();
+  if (!parent && JS::GetClass(object) == &kBlobClass) {
+    const auto trace = JS::GetReservedSlot(object, kFileSlotName);
+    const auto span = JS::GetReservedSlot(object, kFileSlotModified);
+    if (trace.isInt32() && span.isInt32())
+      parent = {uint32_t(trace.toInt32()), uint32_t(span.toInt32())};
+  }
+  keypath::RememberBlob(url, parent);
+#endif
   if (state.objectUrlExchange) return RetainRemoteObjectUrl(state, object, url);
   return state.objectUrls->Retain(object, bytes, url, origin, state.objectUrlOwner);
 }
@@ -69,6 +82,9 @@ bool RevokeObjectUrl(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (state.objectUrlExchange) {
     if (!RevokeRemoteObjectUrl(state, url)) return false;
   } else state.objectUrls->Revoke(url, origin, state.objectUrlOwner);
+#ifdef RUYIJS_KEYPATH
+  keypath::ForgetBlob(url);
+#endif
   args.rval().setUndefined();
   return true;
 }
