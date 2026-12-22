@@ -1,6 +1,9 @@
 #ifndef RUYIJS_SCHEDULING_STATE_H
 #define RUYIJS_SCHEDULING_STATE_H
 #include "execution_scheduling/realm.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "domain/execution_scheduling/public_handles.h"
 #include <chrono>
 #include <algorithm>
@@ -12,6 +15,9 @@
 #include "js/GCVector.h"
 
 namespace ruyijs::execution_scheduling {
+#ifdef RUYIJS_KEYPATH
+const char* TraceTaskKind(Kind kind);
+#endif
 struct IdleHandleKey {
   JSObject* factory = nullptr;
   uint32_t handle = 0;
@@ -26,6 +32,9 @@ struct IdleHandleKeyHash {
   }
 };
 struct Callback {
+#ifdef RUYIJS_KEYPATH
+  keypath::Link parent;
+#endif
   uint64_t id = 0;
   uint32_t replayFirings = 0;
   bool messageReplay = false;

@@ -1,4 +1,7 @@
 #include "runtime/api_monitor.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath_sink.h"
+#endif
 #include "domain/observability/api_monitor.h"
 #include "runtime/runtime.h"
 #include "jsapi.h"
@@ -32,9 +35,17 @@ ApiMonitor::ApiMonitor(JSContext* cx, bool debug)
 
 ApiMonitor::~ApiMonitor() = default;
 
-bool ApiMonitor::enabled() const { return state_->monitor.enabled(); }
+bool ApiMonitor::enabled() const {
+#ifdef RUYIJS_KEYPATH
+  if (keypath::Settings()) return true;
+#endif
+  return state_->monitor.enabled();
+}
 
 void ApiMonitor::Port(void* context, const char* iface, const char* member, int type) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Access(iface, member, type);
+#endif
   static_cast<ApiMonitor*>(context)->Record(iface, member, type);
 }
 

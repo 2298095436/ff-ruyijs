@@ -30,6 +30,9 @@ bool Child::Exchange(std::string_view request, std::string* reply) {
     return WebKit::Fail(cx_, "Worker service request exceeds the frame limit");
   std::string outgoing(1, kServiceRequest);
   outgoing.append(request);
+#ifdef RUYIJS_KEYPATH
+  if (AppendLink(outgoing, keypath::Current())) outgoing.front() = kTracedService;
+#endif
   if (!pipe_.Queue(std::move(outgoing)))
     return WebKit::Fail(cx_, "Worker service queue is full or closed");
   const ULONGLONG deadline = GetTickCount64() + 30000;
@@ -46,6 +49,9 @@ bool Child::Exchange(std::string_view request, std::string* reply) {
       // and service worker frames wait for the serve loop.
       const bool deferrable = !frame.empty() &&
           (frame[0] == '\x01' || frame[0] == '\x07' || frame[0] == kSharedConnect ||
+#ifdef RUYIJS_KEYPATH
+           frame[0] == kTracedMessage || frame[0] == kTracedToken ||
+#endif
            frame[0] == kSharedMessage || frame[0] == kSharedClose || (service() && frame[0] >= '\x10'));
       if (!deferrable || deferred_.size() >= Pipe::kMaxQueuedFrames ||
           frame.size() > Pipe::kMaxFrame - deferredBytes_) break;

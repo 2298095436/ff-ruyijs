@@ -1,4 +1,7 @@
 #include "runtime/user_activation_ports.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "runtime/secure_exposure.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/native_stack.h"
@@ -74,6 +77,9 @@ bool Reply(JSContext* cx, JS::HandleObject codec, JS::HandleValue id,
 
 bool Run(JSContext* cx, js::cli::OptionParser* options, Checkpoint checkpoint,
          const SessionThreads& threads) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Process keypathProcess;
+#endif
   SessionOptions session;
   if (!options->getMultiStringOption('m').empty() ||
       !options->getMultiStringOption('p').empty() ||
@@ -111,6 +117,9 @@ bool RunSession(JSContext* cx, const SessionOptions& session, js::cli::OptionPar
   const uintptr_t entry = RUYIJS_ENTRY_POSITION();
   if (session.host) return Host(cx, cli, checkpoint, *session.host, NativeStackBelow(cx, entry));
   if (session.stack) MatchNativeStack(cx, entry, session.stack);
+#ifdef RUYIJS_KEYPATH
+  keypath::Session keypathSession(cx);
+#endif
 #if !defined(_WIN32)
   // A plain Context (no engine stack) owns the process. Its helpers are a new
   // process group, so they are not reaped by the shell exiting; they notice

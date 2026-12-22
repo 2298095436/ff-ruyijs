@@ -1,4 +1,7 @@
 #include "runtime/secure_exposure.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "js/GlobalObject.h"
 #include "runtime/page_load.h"
 #include "runtime/browsing_context.h"
@@ -427,6 +430,9 @@ void PageLoad::RunDocumentStart(Owners& owners) {
     if (source.init(cx, documentStart_.data(), documentStart_.size(), JS::SourceOwnership::Borrowed)) {
       JS::RootedScript script(cx, JS::Compile(cx, options, source));
       if (script) browser_environment::MarkHostScript(script);
+#ifdef RUYIJS_KEYPATH
+      keypath::Scope sourceScope(keypath::Script(script, "<document-start>"));
+#endif
       ok = script && JS_ExecuteScript(cx, script, &value);
     }
     if (!ok && JS_IsExceptionPending(cx)) {

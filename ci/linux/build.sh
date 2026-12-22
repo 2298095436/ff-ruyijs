@@ -87,13 +87,16 @@ case "$step" in
     clean=(env -u PYTHONPATH -u RUYIJS_SHELL -u LD_LIBRARY_PATH)
     runtime="$("${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.get_runtime_path())")"
     {
-      (cd "$root" && sha256sum dist/js wheelhouse/*.whl)
-      (cd "$runtime/.." && sha256sum _runtime/dist/js)
+      (cd "$root" && sha256sum dist/js dist/js-keypath wheelhouse/*.whl)
+      (cd "$runtime/.." && sha256sum _runtime/dist/js _runtime/dist/js-keypath)
     } > "$RUNNER_TEMP/runtime-sha256.txt"
     "${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.__version__, '$runtime')"
     "${clean[@]}" "$runtime/vendor/necko-derived/python/bin/python3" -c \
       "import sys, ssl, necko, ruyijs_necko; print('helper', sys.version.split()[0], ssl.OPENSSL_VERSION)"
     "${clean[@]}" "$venv/bin/python" "$root/ci/smoke_test.py"
+    timeout -k 5s 120s "${clean[@]}" "$venv/bin/python" "$root/ci/keypath_check.py"
+    timeout -k 5s 90s "${clean[@]}" "$venv/bin/python" "$root/ci/keypath_loopback.py" \
+      --output "$RUNNER_TEMP/keypath-loopback"
     # The Necko helper starts from bytecode and carries no unusable modules.
     "${clean[@]}" "$venv/bin/python" "$root/ci/helper_check.py"
     # Geometry after a mutation equals a fresh layout of the mutated page.

@@ -14,6 +14,9 @@
 #include "js/StableStringChars.h"
 #include "js/String.h"
 
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 namespace ruyijs {
 namespace {
 const JSErrorFormatString* TypeErrorFormat(void*, unsigned) {
@@ -113,6 +116,9 @@ bool ModuleSession::FetchAndCompile(const std::string& url,
   optionsCompile.setFileAndLine(url.c_str(), 1);
   JS::RootedObject compiled(cx_, JS::CompileModule(cx_, optionsCompile, source));
   if (!compiled || !SetPrivateUrl(compiled, url)) return false;
+#ifdef RUYIJS_KEYPATH
+  keypath::Script(JS::GetModuleScript(compiled), url);
+#endif
   Record record;
   record.url = url;
   record.module = std::make_unique<JS::PersistentRootedObject>(cx_, compiled);
@@ -199,6 +205,9 @@ bool ModuleSession::Load(const std::string& url, const std::string& source,
     options.setFileAndLine(url.c_str(), 1);
     JS::RootedObject compiled(cx_, JS::CompileModule(cx_, options, text));
     if (!compiled || !SetPrivateUrl(compiled, url)) return false;
+#ifdef RUYIJS_KEYPATH
+    keypath::Script(JS::GetModuleScript(compiled), url);
+#endif
     Record record;
     record.url = url;
     record.module = std::make_unique<JS::PersistentRootedObject>(cx_, compiled);

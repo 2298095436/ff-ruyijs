@@ -5,6 +5,8 @@
 
 同一份事实的英文版在 [linux.md](linux.md)。
 
+[选择性关键链路 Trace](keypath-trace.zh-CN.md) 默认关闭，只在显式配置后使用独立的 Linux 可执行文件。
+
 ## 平台后端
 
 | 组件 | Linux 后端 |
@@ -28,7 +30,7 @@ PyPI 上的 wheel 由 `.github/workflows/build-linux.yml` 在 Ubuntu 24.04 上�
 ```sh
 ci/linux/build.sh deps     # apt 软件包、clang 21（apt.llvm.org）、cbindgen
 ci/linux/build.sh donor    # SpiderMonkey objdir -> obj/js-linux
-ci/linux/build.sh shell    # dist/js 和 dist/libruyijs_client.so
+ci/linux/build.sh shell    # dist/js、dist/js-keypath 和 dist/libruyijs_client.so
 ci/linux/build.sh necko    # NSS/NSPR、libnecko_core、Neqo 和 Necko helper（Python 3.14）
 ci/linux/build.sh wheel    # wheelhouse/ruyijs-*-manylinux_2_39_x86_64.whl
 ci/linux/build.sh test     # 在全新 venv 里安装 wheel 并运行冒烟测试

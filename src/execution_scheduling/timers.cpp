@@ -30,6 +30,9 @@ Callback* State::Find(uint64_t id) {
 }
 void State::Track(std::unique_ptr<Callback> callback) {
   Callback* raw = callback.get();
+#ifdef RUYIJS_KEYPATH
+  raw->parent = keypath::Schedule(TraceTaskKind(raw->kind));
+#endif
   callbackById[raw->id] = raw;
   if (raw->publicHandle) {
     auto& handles = Handles(raw->global);

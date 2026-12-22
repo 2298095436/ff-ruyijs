@@ -113,6 +113,9 @@ bool PollShared(State& state, bool* delivered) {
     }
     state.serviceCursor = (state.serviceCursor + i + 1) % state.sharedWorkers.size();
     *delivered = true;
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope serviceScope(UnwrapService(frame));
+#endif
     if (!frame.empty() && frame[0] == kServiceRequest) {
       std::string reply;
       if (!entry.record.service.owner || !entry.record.service.request ||

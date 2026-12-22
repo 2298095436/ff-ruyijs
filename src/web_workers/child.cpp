@@ -1,4 +1,7 @@
 #include "web_workers/child.h"
+#ifdef RUYIJS_KEYPATH
+#include "web_workers/keypath_frame.h"
+#endif
 #include "web_workers/clone.h"
 #include "web_workers/handlers.h"
 #include "web_workers/error_event.h"
@@ -62,6 +65,9 @@ bool Child::Send(JSContext* cx, unsigned argc, JS::Value* vp) {
     std::vector<uint32_t> bridged;
     if (!EncodeMessage(cx, child.exception_, args[0], args.get(1), &frame, &bridged)) return false;
   }
+#ifdef RUYIJS_KEYPATH
+  TraceMessage(frame);
+#endif
   if (!child.pipe_.Queue(std::move(frame))) return WebKit::Fail(cx, "Worker outgoing queue is full or closed");
   // Submit OS writes now, including when the script next enters a busy loop.
   const auto status = child.pipe_.Flush();
@@ -94,6 +100,10 @@ bool Child::Serve(Checkpoint checkpoint, ExceptionCapture& errors, const ChildTa
       errors.BeginRequest();
       if (tasks.begin) tasks.begin(tasks.context);
       JS::RootedValue value(cx_);
+#ifdef RUYIJS_KEYPATH
+      keypath::Scope delivery(booted && dedicated() ? TakeMessage(frame) : keypath::Link{},
+                              "worker.message");
+#endif
       if (!booted) {
         booted = true;
         if (!EvaluateStartup(frame, startup)) return false;

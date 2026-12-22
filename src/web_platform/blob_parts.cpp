@@ -3,6 +3,9 @@
 // File therefore share one byte-accumulation rule and one UTF-8 path, and the
 // kBlobByteLimit ceiling is enforced before any Uint8Array is built.
 #include "web_platform/state.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "web_platform/text_codec.h"
 
 #include "runtime/web_kit.h"
@@ -228,6 +231,16 @@ JSObject* MakeBlob(State& state, const std::string& bytes, const std::string& ty
   JS::SetReservedSlot(object, kBlobTypeSlot, type_value);
   JS::SetReservedSlot(object, kFileSlotName, JS::UndefinedValue());
   JS::SetReservedSlot(object, kFileSlotModified, JS::UndefinedValue());
+#ifdef RUYIJS_KEYPATH
+  // A plain Blob already reserves the two File-only slots. A URL may be
+  // created later by a different script in the same realm.
+  if (clasp == &kBlobClass) {
+    if (auto link = keypath::Current()) {
+      JS::SetReservedSlot(object, kFileSlotName, JS::Int32Value(int32_t(link.trace)));
+      JS::SetReservedSlot(object, kFileSlotModified, JS::Int32Value(int32_t(link.span)));
+    }
+  }
+#endif
   return object;
 }
 }  // namespace ruyijs::web_platform

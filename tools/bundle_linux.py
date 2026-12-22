@@ -127,7 +127,7 @@ def libraries(target):
     if not patchelf:
         raise RuntimeError('Install patchelf before bundling Linux')
     binaries = [p for p in target.rglob('*') if p.is_file() and not p.is_symlink() and
-                ('.so' in p.name or p.name in ('js', 'python3'))]
+                ('.so' in p.name or p.name in ('js', 'js-keypath', 'python3'))]
     lib = target / 'lib'
     lib.mkdir(exist_ok=True)
     for binary in binaries:
@@ -172,7 +172,7 @@ def bundle(project, target):
     if target.exists():
         shutil.rmtree(target)
     (target / 'dist').mkdir(parents=True)
-    for name in ('js', 'libruyijs_client.so'):
+    for name in ('js', 'js-keypath', 'libruyijs_client.so'):
         shutil.copy2(project / 'dist' / name, target / 'dist' / name)
         command('strip', '--strip-debug', target / 'dist' / name)
     shutil.copy2(project / 'src/client/ruyijs.h', target / 'dist/ruyijs.h')

@@ -142,6 +142,7 @@ jobs:
           name: ruyijs-linux-native
           path: |
             dist/js
+            dist/js-keypath
             dist/libruyijs_client.so
           if-no-files-found: error
           retention-days: 14
@@ -174,6 +175,15 @@ jobs:
 
       - name: Test the installed wheel
         run: ci/linux/build.sh test
+
+      - name: Upload synthetic trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keypath-loopback-linux
+          path: ${{ runner.temp }}/keypath-loopback/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload form compatibility evidence
         if: always()
