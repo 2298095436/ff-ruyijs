@@ -1,4 +1,7 @@
 #include "interaction/internal.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "js/Conversions.h"
 #include "js/PropertyAndElement.h"
 #include "jsfriendapi.h"
@@ -92,7 +95,13 @@ static bool Change(JSContext* cx, unsigned argc, JS::Value* vp, bool adding) {
   auto listener = std::make_shared<Listener>(cx, callback, target->aggregate.id(), id,
                                             std::move(type), options.capture);
   state->listeners.push_back(listener);
+#ifdef RUYIJS_KEYPATH
+  auto registered = keypath::Schedule("event");
+  state->callbacks.emplace(id, [state, listener, registered](domain::DomEvent& event, uint64_t owner) {
+    keypath::Scope callbackScope(registered, "event");
+#else
   state->callbacks.emplace(id, [state, listener](domain::DomEvent& event, uint64_t owner) {
+#endif
     state->invoke(listener, event, owner);
   });
   if (signal.isUndefined()) return true;

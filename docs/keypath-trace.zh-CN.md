@@ -1,0 +1,89 @@
+# Linux 选择性关键链路 Trace
+
+默认使用标准 `dist/js`，其中没有关键链路探针、记录线程或共享缓冲。新 Linux wheel 另带
+`dist/js-keypath`。在创建 Python `Context` 或 `Engine` 前同时设置以下三个环境变量才会自动选择它。
+显式传入的 `shell=` 或 `RUYIJS_SHELL` 优先。使用原生客户端时需自行选择 `dist/js-keypath` 并传入同样的环境变量。
+
+```sh
+out=$(mktemp -d)
+export RUYIJS_KEYPATH_TRACE=1
+export RUYIJS_KEYPATH_FILE="$out/trace-{pid}.jsonl"
+export RUYIJS_KEYPATH_SCRIPTS='https://offline.invalid/target.js'
+timeout -k 3s 20s python - <<'PY'
+from ruyijs import Context
+
+with Context(timeout=5) as ctx:
+    ctx.configure_clock("logical", epoch_ms=1700000000000)
+    ctx.eval("""eval('Promise.resolve().then(() => setTimeout(() => JSON.stringify(navigator.language), 1))')""",
+             filename="https://offline.invalid/target.js")
+    ctx.advance(10, max_tasks=20, max_wall_ms=1000)
+PY
+ls -l "$out"
+unset RUYIJS_KEYPATH_TRACE RUYIJS_KEYPATH_FILE RUYIJS_KEYPATH_SCRIPTS
+```
+
+## 配置
+
+以下参数均加前缀 `RUYIJS_KEYPATH_`。配置在进程启动时读取，共享 Engine 的所有会话共享文件、时钟和总预算。
+无命中时不创建文件。输出目录须已存在，文件按 0600 独占新建，已有路径、错误配置或打开失败会停止记录。
+建议每次运行使用新目录，`{pid}` 会替换为主进程号。
+
+| 后缀 | 默认 | 含义 |
+| --- | --- | --- |
+| `TRACE` | 关 | 仅 `1` 启用 |
+| `FILE` | 无 | 必填，JSONL 文件路径 |
+| `SCRIPTS` | 无 | 必填，完整脚本 URL 或宿主提供的文件名模式 |
+| `REQUESTS` | 全部关联请求 | 仅过滤发送事件，匹配发送前的完整 URL |
+| `READS` | 全部已接入的属性 | 按 `接口.属性` 过滤，如 `Navigator.*,Document.title` |
+| `START_MS` | 0 | 从记录器启动算起，按单调时钟延迟开启 |
+| `DURATION_MS` | 0 | 开启时长，0 表示不限。结束点不包含在窗口内 |
+| `SAMPLE_EVERY` | 1 | 在命中的根脚本里从第一个起每 N 个记录一条链 |
+| `BOUNDARY_EVERY` | 1 | 每个 JS 会话从第一条起每 N 次记录一次读取、编码、序列化、时间或随机数边界。保留来源、异步和发送事件 |
+| `NO_ION` | 关 | 仅 `1` 阻止已染色脚本进入 Ion 优化编译和试探性内联。保留 Baseline 和其他脚本的 JIT |
+| `MAX_EVENTS` | 50000 | 1 到 10000000，包含截断标记 |
+| `MAX_BYTES` | 8388608 | 64 到 1073741824，包含换行和截断标记 |
+
+模式按逗号或换行分隔，区分大小写，匹配整个字符串。仅 `*` 为通配符，`?` 是查询分隔符。
+每项最长 1024 字节，每组选项至多 32 项且合计至多 8192 字节。超过 8192 字节的 URL 不参与模式匹配。
+时间参数是 32 位无符号毫秒数，两种采样间隔范围为 1 到 10000000。
+只有窗口内执行的根脚本才会建立来源关联。
+
+## 读取结果
+
+文件按提交顺序排列。每个普通事件的 `span_id` 在文件内唯一，`trace_id` 为根脚本的编号，
+`parent_span_id` 为直接父节点，根的父编号为 0。`us` 为相对启动时间，`pid` 区分主进程和 Worker。
+从 `necko.send` 向上查父节点，可以找到 `schedule/http`、回调的 `resume` 与 `schedule`、
+`derive/eval` 和 `script/root`。Promise 注册时捕获来源，在实际入队时写入 `schedule`。
+同一条链中有更新的解决方节点时，串行 `.then()` 会关联到该节点。
+其他脚本解决 Promise 时保留注册方的来源，未染色的反应不会继承解决方的标记。
+`request_id` 为每次准备写入 Necko helper 的发送编号，重试和重定向单独编号。
+它不写入请求头，也不代表服务端已经接收。其他事件的 `request_id` 为 0。
+
+日志只记名称和有限长度的来源或发送 URL。查询、片段、URL 用户信息以及 Blob 和 data URL 内容会被剔除。
+路径和文件名仍可能含敏感信息。记录器不采集 JS 源文、属性值、随机值、请求头、请求体或响应体。
+JSONL 文件按可打印 ASCII 输出，无法直接表示的字符和双引号、反斜杠替换为下划线。
+
+## 实现范围
+
+构建器在生成目录内对固定 Firefox 版本的部分统一编译单元插入探针，保持子模块、缓存的
+`libjs_static.a` 和普通运行时独立。锚点不匹配会让构建失败。已有 WebIDL 监视端口提供属性读取，
+SpiderMonkey 原生函数提供 JSON、Date 和 Math.random 边界。对目标脚本避免内联绕过时间和随机数探针。
+URI 编解码来自 SpiderMonkey，TextEncoder、TextDecoder、Base64、structuredClone 和 Web Crypto 随机数使用现有原生绑定。
+
+来源按 ScriptSource ID 保留，可识别经典脚本、模块、宿主的 `<document-start>`、eval、Function、Blob URL 和 Worker 启动脚本。
+Promise 反应、queueMicrotask、计时器、动画帧、消息任务、事件监听器、Worker 启动与 HTTP 任务携带两个整数。
+它不逐条记录 JS 指令，不覆盖所有 WebIDL 绑定、Wasm 内部、任意跨进程消息的逐条发送关系或 TLS 帧。
+没有在窗口内注册的回调可能仅由当前脚本来源恢复。会话最多保留 65536 个脚本来源和 4096 个 Blob URL。
+
+主进程和 Worker 共享 4096 槽环形缓冲。生产者不写盘，使用共享 futex 唤醒空闲写线程。
+写线程为截断预留一行和 48 字节。
+预算耗尽或队列无法继续发布时，最后一行形如 `{"kind":"truncated","reason":"events"}`，
+原因还可以是 `bytes` 或 `queue`。关闭最多等待写线程 200 毫秒。磁盘故障、强杀或超时退出可能丢失尾部。
+
+在 Linux 虚拟环境安装本分支的 wheel 后，可运行以下检查。回环测试只使用 127.0.0.1。
+
+```sh
+timeout -k 5s 120s python ci/keypath_sink_check.py
+timeout -k 5s 120s python ci/keypath_check.py
+timeout -k 5s 90s python ci/keypath_loopback.py
+```

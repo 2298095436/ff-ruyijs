@@ -1,4 +1,7 @@
 #include "runtime/interface_objects.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath_sink.h"
+#endif
 #include "runtime/runtime.h"
 #include "runtime/pipe.h"
 #include "runtime/exception_capture.h"
@@ -36,6 +39,10 @@
 
 namespace ruyijs {
 bool RunWorker(JSContext* cx, js::cli::OptionParser* options, Checkpoint checkpoint) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Process keypathProcess(true);
+  keypath::Session keypathSession(cx);
+#endif
   JS_SetGCParameter(cx, JSGC_COMPACTING_ENABLED, 0);
   const char* name = options->getStringOption("ruyijs-worker");
   if (!name) { JS_ReportErrorASCII(cx, "ruyijs worker requires a pipe name"); return false; }
@@ -117,6 +124,17 @@ bool RunWorker(JSContext* cx, js::cli::OptionParser* options, Checkpoint checkpo
   web_platform::Realm platform(cx, page, helpers, events);
   BindBlobStreams(platform, resources);
   browser_environment::Environment environment(cx, page);
+#ifdef RUYIJS_KEYPATH
+  if (keypath::Settings()) {
+    auto access = [](void*, const char* iface, const char* member, int type) {
+      keypath::Access(iface, member, type);
+    };
+    environment.SetApiMonitor(access, nullptr);
+    events.SetApiMonitor(access, nullptr);
+    scheduling.SetApiMonitor(access, nullptr);
+    resources.SetApiMonitor(access, nullptr);
+  }
+#endif
   platform.SetLineBreakPort([](void* context) {
     // navigator.platform "Win32" (and an unset one: the default profile is
     // Windows) writes CR LF; "MacIntel", "Linux x86_64"... write LF.

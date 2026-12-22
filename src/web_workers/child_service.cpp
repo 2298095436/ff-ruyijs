@@ -30,6 +30,15 @@ bool Child::Exchange(std::string_view request, std::string* reply) {
     return WebKit::Fail(cx_, "Worker service request exceeds the frame limit");
   std::string outgoing(1, kServiceRequest);
   outgoing.append(request);
+#ifdef RUYIJS_KEYPATH
+  if (outgoing.size() <= Pipe::kMaxFrame - 8) {
+    if (auto link = keypath::Current()) {
+      outgoing.front() = kTracedService;
+      for (auto word : {link.trace, link.span})
+        for (unsigned i = 0; i < 4; ++i) outgoing.push_back(char(word >> (8 * i)));
+    }
+  }
+#endif
   if (!pipe_.Queue(std::move(outgoing)))
     return WebKit::Fail(cx_, "Worker service queue is full or closed");
   const ULONGLONG deadline = GetTickCount64() + 30000;

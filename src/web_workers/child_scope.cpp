@@ -6,6 +6,9 @@
 // takes). OrderGlobalScope re-defines WorkerGlobalScope.prototype's own keys in
 // Firefox's binding order once every installer has run.
 #include "web_workers/child.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "document_model/exception.h"
 #include "runtime/binding_order.h"
 #include "runtime/page_helpers.h"
@@ -52,8 +55,15 @@ bool Child::ImportScripts(const JS::CallArgs& args) {
     options.setFileAndLine(url.c_str(), 1);
     JS::SourceText<mozilla::Utf8Unit> script;
     JS::RootedValue ignored(cx_);
+#ifdef RUYIJS_KEYPATH
+    if (!script.init(cx_, source.data(), source.size(), JS::SourceOwnership::Borrowed)) return false;
+    JS::RootedScript compiled(cx_, JS::Compile(cx_, options, script));
+    keypath::Scope importScope(keypath::Script(compiled, url, keypath::Current()));
+    if (!compiled || !JS_ExecuteScript(cx_, compiled, &ignored)) return false;
+#else
     if (!script.init(cx_, source.data(), source.size(), JS::SourceOwnership::Borrowed) ||
         !JS::Evaluate(cx_, options, script, &ignored)) return false;
+#endif
   }
   args.rval().setUndefined();
   return true;

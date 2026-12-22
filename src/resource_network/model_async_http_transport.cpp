@@ -33,10 +33,16 @@ void AsyncHttp::Launch(uint64_t id) noexcept {
     // Captures are copied while still on the original owning thread.
     // The transport thread leases helpers of the owning session's partition.
     auto task = [inbox = inbox_, outcome = job.outcome, method = exchange.method(),
+#ifdef RUYIJS_KEYPATH
+                 parent = job.parent,
+#endif
                  url = exchange.url(), headers = exchange.headers(), body = exchange.body(),
                  remaining = exchange.remaining(), partition = CurrentPartition(),
                  cancel = job.cancel]() noexcept {
       PartitionScope scope(partition);
+#ifdef RUYIJS_KEYPATH
+      keypath::Scope transportScope(parent);
+#endif
       outcome->transport = true;
       outcome->result = {};
       try {

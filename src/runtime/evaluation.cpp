@@ -19,6 +19,9 @@
 #include "js/StableStringChars.h"
 #include "js/String.h"
 
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 namespace ruyijs {
 namespace {
 PageFrames* FramesOf(JSObject* page) {
@@ -209,6 +212,10 @@ bool Evaluate(JSContext* cx, JS::HandleObject page, JS::HandleString code,
       return false;
     JS::RootedScript script(cx, JS::Compile(cx, options, source));
     if (script && host) browser_environment::MarkHostScript(script);
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope sourceScope(keypath::Script(script, filename ? filename : "",
+                                             introduction ? keypath::Current() : keypath::Link{}));
+#endif
     *success = script && JS_ExecuteScript(cx, script, value);
     if (!*success) {
       if (failure && !host && JS_IsExceptionPending(cx) && !JS_IsThrowingOutOfMemory(cx)) {
