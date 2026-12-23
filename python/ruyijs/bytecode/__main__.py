@@ -14,7 +14,8 @@ def _emit(value):
 
 def _vault(trace, directory):
     directory.mkdir(mode=0o700)
-    manifest = {"sources": [], "tasks": list(trace.tasks.values()), "scripts": []}
+    manifest = {"sources": [], "tasks": list(trace.tasks.values()), "scripts": [],
+                "sites": trace.sites, "callers": list(trace.callers.values())}
     for source in trace.sources.values():
         row = source.metadata()
         if source.encoding != "missing":

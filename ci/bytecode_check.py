@@ -95,6 +95,16 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"do not overwrite")
 
     def test_channels(self):
+        with self.settings(self.directory / "old.jsonl", jsonl={"SCRIPTS": ROOT}):
+            with self.assertRaisesRegex(ValueError, "must be different"):
+                with Context(shell=self.shell):
+                    self.fail("same-path configuration started a shell")
+        self.assertFalse((self.directory / "old.jsonl").exists())
+        alias = self.directory / "alias.rbc"
+        alias.symlink_to(self.path)
+        with self.record(alias) as ctx:
+            self.assertEqual(ctx.eval("42", filename=ROOT), 42)
+        self.assertFalse(self.path.exists())
         with self.record(jsonl={"SCRIPTS": OTHER, "PAYLOADS": 1}) as ctx:
             maps = Path(f"/proc/{ctx._process.pid}/maps").read_text()
             self.assertIn("/memfd:ruyijs-bytecode", maps)
@@ -198,6 +208,23 @@ class BytecodeTests(unittest.TestCase):
         self.assertTrue(any(r.get("error") for r in rows))
         self.assertTrue(trace.options["native"])
 
+    def test_native_callback_dependencies(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            answer = ctx.eval("""
+                function render(a,b,c) {
+                    return JSON.stringify({get x(){return a+1}, get y(){return b+2}});
+                }
+                render(40,40,40)
+            """, filename=ROOT)
+        self.assertEqual(answer, '{"x":41,"y":42}')
+        graph = Analysis(Trace(self.path))
+        args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:3]
+        native, = [n for n in graph.nodes.values() if n.op == "Native" and n.operand == "stringify"]
+        self.assertEqual(graph.taint(native.index, sources=args)["reached"], args[:2])
+        self.assertEqual(graph.taint(sources=args)["reached"], args[:2])
+        self.assertEqual([graph.nodes[i].values for i in native.deps if graph.nodes[i].op == "Return"],
+                         [(41,), (42,)])
+
     def test_vault(self):
         code = """const f = new Function("n", "return eval('n + 4')");
             eval('[1,2,3]'); eval('["\\u4e2d"]'); f(38)
@@ -218,6 +245,30 @@ class BytecodeTests(unittest.TestCase):
         t, rows = self.read(self.directory / "no-source")
         self.assertNotIn("native", {r["kind"] for r in rows})
         self.assertFalse(any(s.data for s in t.sources.values()))
+
+    def test_shared_source_lineage(self):
+        names = [f"https://offline.invalid/{n}/demo.js" for n in range(3)]
+        with self.record() as ctx:
+            ctx.eval("""
+                function shared(n) {
+                    if (n) return shared(n-1);
+                    return eval("20+1") + new Function("return 21")();
+                }
+            """, filename=OTHER)
+            for name in names:
+                self.assertEqual(ctx.eval("shared(2)", filename=name), 42)
+        t, rows = self.read()
+        self.assertEqual(sum(s.url == OTHER for s in t.sources.values()), 1)
+        ops = {(r["stream"], r["frame"], r["pc"]): r["op"] for r in rows if r["kind"] == "op"}
+        for origin, opcode in (("eval", "Eval"), ("Function", "New")):
+            chains = [list(t.lineage(s.id)) for s in t.sources.values() if s.origin == origin]
+            self.assertEqual([chain[-1]["url"] for chain in chains], names)
+            for derived, shared, root in chains:
+                self.assertEqual(shared["url"], OTHER)
+                self.assertEqual(shared["parent"], root["id"])
+                for node, op in ((derived, opcode), (shared, "Call")):
+                    site = node["site"]
+                    self.assertEqual(ops[site["stream"], site["frame"], site["pc"]], op)
 
     def test_failed_dynamic_compilation(self):
         with self.record() as ctx:
@@ -260,6 +311,41 @@ class BytecodeTests(unittest.TestCase):
         self.assertIn(stores[0]["index"], active)
         self.assertNotIn(stores[1]["index"], active)
 
+    def test_field_dependencies(self):
+        cases = [
+            ("return {x:a,y:b}.x", 42, [0]),
+            ("let o={x:b}; o.x=a; return o.x", 42, [0]),
+            ("return [a,b][1]", 42, [1]),
+            ("let o={x:b,y:b}; o.x=a; return JSON.stringify(o)", '{"x":42,"y":42}', [0, 1]),
+            ("let o={x:a,y:b}; delete o.x; return JSON.stringify(o)", '{"y":42}', [1]),
+        ]
+        for i, (body, expected, sources) in enumerate(cases):
+            path = self.directory / f"field-{i}"
+            with self.subTest(body=body), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("function f(a,b){" + body + "} f(42,42)", filename=ROOT),
+                                 expected)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
+    def test_arguments_and_rest(self):
+        cases = [
+            ("(a,b){return arguments[1]}", "(42,42)", [1]),
+            ("(a,b){arguments[0]=b; return a}", "(42,42)", [1]),
+            ("(a,b){'use strict'; arguments[0]=b; return a}", "(42,42)", [0]),
+            ("(a,b){a=b; return arguments[0]}", "(42,42)", [1]),
+            ("(a,b){'use strict'; a=b; return arguments[0]}", "(42,42)", [0]),
+            ("(a,...rest){return rest[0]}", "(42,42)", [1]),
+            ("(a,b){return a+b}", "(...[21,21])", [0, 1]),
+        ]
+        for i, (body, call, sources) in enumerate(cases):
+            path = self.directory / f"arguments-{i}"
+            with self.subTest(body=body), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("function f" + body + " f" + call, filename=ROOT), 42)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
     def test_determinism(self):
         def run(seed, name):
             path = self.directory / name
@@ -289,6 +375,44 @@ class BytecodeTests(unittest.TestCase):
         with self.assertRaisesRegex(IncompleteTrace, "budget"):
             list(Trace(self.directory / "2000"))
 
+    def test_random_control_is_independent(self):
+        def run(name, insert):
+            with self.record(self.directory / name, SEED=77) as ctx:
+                ctx.configure_random("0000000000000001", "0000000000000002")
+                first = ctx.eval("Math.random()", filename=OTHER)
+                if insert:
+                    ctx.eval("Math.random()", filename=ROOT)
+                return first, ctx.eval("Math.random()", filename=OTHER)
+        self.assertEqual(run("plain", False), run("insert", True))
+
+    def test_worker_import(self):
+        with self.record() as ctx:
+            ctx.configure_clock("logical", epoch_ms=1700000000000)
+            ctx.load_page("https://offline.invalid/", "<title>Test</title>")
+            headers = [("Content-Type", "text/javascript")]
+            worker = "importScripts('/helper.js'); postMessage(helper(41))"
+            helper = "function helper(x){return eval('x+1')}"
+            ctx.put_resource("https://offline.invalid/worker.js", worker, headers=headers)
+            ctx.put_resource("https://offline.invalid/helper.js", helper, headers=headers)
+            ctx.eval("""
+                let answer=0;
+                const w=new Worker("/worker.js");
+                w.onmessage=e=>{answer=e.data;w.terminate()};
+                w.onerror=()=>answer=-1;void 0
+            """, filename=ROOT)
+            for _ in range(40):
+                ctx.advance(100, max_tasks=1000, max_wall_ms=500)
+                if ctx.eval("answer"):
+                    break
+            self.assertEqual(ctx.eval("answer"), 42)
+            self.assertEqual([r["matched"] for r in ctx.net_log()], [True, True])
+        t, rows = self.read()
+        self.assertEqual(len({r["pid"] for r in rows}), 2)
+        nested, = [s for s in t.sources.values() if s.origin == "eval"]
+        lineage = [s for s in t.lineage(nested.id) if "origin" in s]
+        self.assertEqual([s["origin"] for s in lineage], ["eval", "import", "worker", "root"])
+        self.assertEqual([t.sources[s["id"]].text for s in lineage[:3]], ["x+1", helper, worker])
+
     def test_worker(self):
         body = "onmessage=e=>Promise.resolve(e.data).then(n=>postMessage(eval('n+1')))"
         for dual in (False, True):
@@ -304,7 +428,10 @@ class BytecodeTests(unittest.TestCase):
                     w.postMessage(41);
                     URL.revokeObjectURL(url);
                 """, filename=OTHER)
-                ctx.advance(3000, max_tasks=10000, max_wall_ms=6000)
+                for _ in range(40):
+                    ctx.advance(100, max_tasks=1000, max_wall_ms=500)
+                    if ctx.eval("answer"):
+                        break
                 self.assertEqual(ctx.eval("answer"), 42)
             t, rows = self.read(path)
             self.assertEqual(len({r["pid"] for r in rows}), 2)
@@ -333,7 +460,10 @@ class BytecodeTests(unittest.TestCase):
             ctx.advance(50, max_tasks=100)
             self.assertEqual(ctx.eval("answer"), 43)
         t, rows = self.read()
-        self.assertTrue(any(r.get("resume") for r in rows))
+        resumes = {r["frame"] for r in rows if r.get("resume")}
+        self.assertEqual(resumes, {r["frame"] for r in rows if r.get("op") == "AfterYield"})
+        self.assertTrue(any(r.get("resume") and t.scripts[r["stream"], r["script"]].name == "work"
+                            for r in rows))
         self.assertTrue(any(r.get("error") for r in rows))
         self.assertTrue({"timeout", "promise"} <= {x["name"] for x in t.tasks.values()})
 
@@ -360,6 +490,8 @@ class BytecodeTests(unittest.TestCase):
         trace = Trace(self.path, allow_partial=True)
         self.assertTrue(list(trace))
         self.assertEqual(trace.status, "budget")
+        with self.assertRaisesRegex(FormatError, "complete recording"):
+            Analysis(Trace(self.path, allow_partial=True))
         data = self.path.read_bytes()
         for i, content in enumerate((data[:5], data[:-2], data[:8] + b"\xff" + data[9:],
                                      data[:48] + b"\x00\x00" + data[50:],
@@ -368,6 +500,30 @@ class BytecodeTests(unittest.TestCase):
             path.write_bytes(content)
             with self.assertRaises(FormatError):
                 list(Trace(path))
+
+    def test_malformed_frame_and_arguments(self):
+        with self.record() as ctx:
+            self.assertEqual(ctx.eval("Math.max(40,42)", filename=ROOT), 42)
+        self.read()
+        data = self.path.read_bytes()
+        size, = struct.unpack_from("<I", data, 32)
+        pos = 48
+        locations = {}
+        while pos < 48 + size:
+            length, kind, _ = struct.unpack_from("<HBB", data, pos)
+            locations.setdefault(kind, pos + 4)
+            pos += length
+        for name, address, value, error in (
+            ("parent", locations[6] + 12, 0xffffffff, "missing frame parent"),
+            ("args", locations[10] + 8, 3, "missing argument chunk"),
+            ("extra", locations[12] + 4, 1, "unexpected argument chunk"),
+        ):
+            path = self.directory / name
+            damaged = bytearray(data)
+            struct.pack_into("<I", damaged, address, value)
+            path.write_bytes(damaged)
+            with self.assertRaisesRegex(FormatError, error):
+                list(Trace(path, allow_partial=True))
 
     def test_analysis_and_cli(self):
         with self.record() as ctx:

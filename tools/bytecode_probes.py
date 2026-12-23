@@ -22,8 +22,13 @@ def interpreter(source):
   if (nativeId) ruyijs::bytecode::NativeLeave(nativeId, args, ok);""")
 
     # Calls and generator resumes can push a frame in the same activation.
-    after("  InterpreterActivation activation(state, cx, entryFrame);",
-          "  bool recording = ruyijs::bytecode::Enter(entryFrame);")
+    after("  InterpreterActivation activation(state, cx, entryFrame);", "  bool recording;")
+    # A top-level generator/async resume restores its frame (and sets
+    # isResumingGenerator) only after the activation was constructed.
+    before("    if (!probes::EnterScript(cx, script, script->function(), entryFrame)) {",
+           "    recording = ruyijs::bytecode::Enter(entryFrame);")
+    before("    if (!entryFrame->prologue(cx)) {",
+           "    recording = ruyijs::bytecode::Enter(entryFrame);")
     before("      if (!REGS.fp()->prologue(cx)) {",
            "      recording = ruyijs::bytecode::Enter(REGS.fp(), true);")
     after("        SET_SCRIPT(generatorScript);",

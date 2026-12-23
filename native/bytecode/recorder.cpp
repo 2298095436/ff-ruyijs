@@ -246,12 +246,19 @@ uint32_t Script(JSScript* script, uint32_t source) {
   uint32_t id = session->next();
   scripts.emplace(key, id);
   auto& out = session->out;
-  out.begin(Kind::Script, 28 + kValueBytes, script->selfHosted());
+  const bool function = script->isFunction();
+  const bool mapped = function && script->argsObjAliasesFormals();
+  out.begin(Kind::Script, 30 + kValueBytes,
+            script->selfHosted() | (mapped << 1) | (function << 2));
   out.put(id);
   for (auto v : key) out.put(v);
   out.put(script->lineno());
-  if (script->isFunction()) Name(out, *script->function());
-  else out.put(Tag::Null);
+  if (function) {
+    Name(out, *script->function());
+    out.put(uint16_t(script->function()->nargs()));
+  } else {
+    out.put(Tag::Null);
+  }
   out.end();
   out.chunks(Kind::Code, id, script->code(), script->length());
   // GC-thing indices are script-local. Preserve names once, never resolving

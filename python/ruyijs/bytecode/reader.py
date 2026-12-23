@@ -131,8 +131,20 @@ class Script:
     line: int
     name: object
     self_hosted: bool
+    mapped_args: bool
+    formals: int | None
     code: bytearray = field(default_factory=bytearray, repr=False)
     names: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass(slots=True)
+class _Frame:
+    id: int
+    script: int
+    caller: int
+    parent: int
+    pending: int | None = None
+    pc: int | None = None
 
 
 @dataclass(slots=True)
@@ -154,6 +166,9 @@ class Trace:
         self.allow_partial = allow_partial
         self.sources = {}
         self.tasks = {}
+        self.sites = {}
+        self.callers = {}
+        self._parents = set()
         self.scripts = {}
         self.stats = {}
         self.streams = {}
@@ -184,7 +199,9 @@ class Trace:
         magic, version, engine, options, seed, budget = _HEADER.unpack(header)
         _require(magic == b"RUYIBC\r\n" and version == 1 and engine == 160, "unsupported format")
         _require(options < 1 << len(_OPTIONS), "unknown header option")
+        _require(_HEADER.size + _BLOCK.size <= budget <= 1 << 40, "invalid file budget")
         self.options = {name: bool(options & (1 << n)) for n, name in enumerate(_OPTIONS)}
+        _require(self.options["interpret"] if self.options["seeded"] else seed == 0, "invalid seed")
         self.seed = seed if self.options["seeded"] else None
         while True:
             data = f.read(_BLOCK.size)
@@ -221,10 +238,31 @@ class Trace:
                     yield {"index": self.events, "stream": stream, "pid": pid, **event}
             self.blocks += 1
 
+    def _site(self, ident, parent, sid, state):
+        # Retain only stacks that created a source or scheduled a task.
+        # A single shared script can serve many different callers.
+        stack = state.frames
+        if not parent or not stack or self.scripts[sid, stack[-1].script].source != parent:
+            return
+        self.sites[ident] = {"stream": sid, "frame": stack[-1].id, "pc": stack[-1].pc}
+        for pos in range(len(stack) - 1, -1, -1):
+            frame = stack[pos]
+            if (sid, frame.id) in self.callers:
+                break
+            self.callers[sid, frame.id] = {
+                "stream": sid, "frame": frame.id, "script": frame.script,
+                "source": self.scripts[sid, frame.script].source,
+                "caller": frame.caller, "parent": frame.parent,
+                "call_pc": stack[pos - 1].pc if frame.caller else None,
+            }
+            if not frame.caller:
+                break
+
     def _record(self, cur, sid, state, kind, flags):
+        _require(sid not in self.stats, "record after stream statistics")
         _require(state.args is None or kind == 12, "missing argument chunk")
         _require(not flags or kind in (2, 4, 6, 7, 8, 9, 10, 11, 14), "unexpected flags")
-        _require(flags <= (7 if kind in (6, 8) else 3 if kind == 2 else 1), "unknown flags")
+        _require(flags <= (7 if kind in (4, 6, 8) else 3 if kind == 2 else 1), "unknown flags")
         if kind == 1:
             op, length, uses, defs, fmt = cur.unpack("BBbbI")
             name = cur.rest().decode("ascii")
@@ -242,6 +280,7 @@ class Trace:
             source = Source(ident, parent, engine_id, size, _ORIGINS[origin], _ENCODINGS[encoding],
                             url, sid, state.pid, bool(flags & 1), bool(flags & 2))
             self.sources[ident] = source
+            self._site(ident, parent, sid, state)
             return {"kind": "source", "source": ident, "origin": source.origin, "parent": parent,
                     "failed": source.failed}
         if kind in (3, 5):
@@ -259,7 +298,9 @@ class Trace:
             buf.extend(chunk)
             return
         if kind == 4:
-            script = Script(*cur.unpack("7I"), cur.value(), bool(flags))
+            _require(not flags & 2 or flags & 4, "arguments on non-function")
+            script = Script(*cur.unpack("7I"), cur.value(), bool(flags & 1), bool(flags & 2),
+                            cur.unpack("H")[0] if flags & 4 else None)
             _require(script.id and (sid, script.id) not in self.scripts and script.source in self.sources and
                      not self.sources[script.source].failed and
                      self.sources[script.source].stream == sid and script.main < script.size and
@@ -271,11 +312,13 @@ class Trace:
             frame, caller, script, parent, argc = cur.unpack("5I")
             entry = self.scripts[sid, script]
             _require(len(entry.code) == entry.size and frame > state.last_id, "invalid frame")
-            _require(not caller or state.frames and state.frames[-1][0] == caller, "invalid caller")
+            _require(not caller or state.frames and state.frames[-1].id == caller, "invalid caller")
             _require(not flags & 4 or caller and flags & 1 and not flags & 2, "invalid direct call")
             _require(not argc or flags & 1, "non-function arguments")
+            if parent and parent not in self.sources and parent not in self.tasks:
+                self._parents.add(parent)
             state.last_id = frame
-            state.frames.append([frame, script, None])
+            state.frames.append(_Frame(frame, script, caller, parent))
             if argc:
                 state.args = (frame, 0, argc)
             return {"kind": "enter", "frame": frame, "caller": caller, "script": script,
@@ -284,13 +327,15 @@ class Trace:
                     "direct": bool(flags & 4)}
         if kind == 7:
             frame, = cur.unpack("I")
-            _require(state.frames and state.frames[-1][0] == frame, "mismatched leave")
+            _require(state.frames and state.frames[-1].id == frame, "mismatched leave")
+            _require(not state.natives or state.natives[-1][1] != frame, "leave inside native call")
             state.frames.pop()
             return {"kind": "leave", "frame": frame, "ok": bool(flags),
                     "value": cur.value() if flags else None}
         if kind == 8:
-            frame, script, pending = state.frames[-1]
-            _require(not pending, "missing opcode result")
+            top = state.frames[-1]
+            frame, script = top.id, top.script
+            _require(not top.pending, "missing opcode result")
             pc, depth, op, count = cur.unpack("IIBB")
             name, length, uses, defs, _ = state.opcodes[op]
             code = self.scripts[sid, script].code
@@ -302,28 +347,39 @@ class Trace:
                 _require(binding[0] and self.options["object_ids"] and
                          name in ("GetAliasedVar", "SetAliasedVar", "InitAliasedLexical"),
                          "invalid lexical binding")
-            _require(count <= total <= depth and count <= 128 and
-                     (uses == -1 or total == uses or flags & 1), "invalid stack input count")
+            if uses == -1:
+                # SpiderMonkey 160 StackUses. Calls consume the callee and
+                # receiver, and constructors also pop newTarget.
+                _require(length == 3, "invalid variable-length stack effect")
+                uses = int.from_bytes(code[pc + 1:pc + 3], "little")
+                if name != "PopN":
+                    uses += 2 + (name in ("New", "NewContent", "SuperCall"))
+            _require(total == min(uses, depth) and count == min(total, 128) and
+                     bool(flags & 1) == (uses > depth) and bool(flags & 2) == (total > count),
+                     "invalid stack input count")
             if total > count:
                 state.args = (0, 0, total - count)
-            state.frames[-1][2] = defs
+            top.pending = defs
+            top.pc = pc
             return {"kind": "op", "frame": frame, "script": script, "pc": pc, "op": name,
                     "opcode": op, "depth": depth, "uses": total, "defs": defs,
                     "imm": code[pc + 1:pc + length].hex(), "short": bool(flags & 1),
                     "atom": self.scripts[sid, script].names.get(pc), "binding": binding,
                     "inputs": [cur.value() for _ in range(count)]}
         if kind == 9:
-            frame, _, pending = state.frames[-1]
+            top = state.frames[-1]
+            frame, pending = top.id, top.pending
             n = cur.byte()
             _require(pending is not None and n <= pending and (not flags or not n),
                      "orphan opcode result")
-            state.frames[-1][2] = None
+            top.pending = None
             return {"kind": "result", "frame": frame, "error": bool(flags),
                     "values": [cur.value() for _ in range(n)]}
 
         if kind == 10:
             ident, frame, argc = cur.unpack("III")
-            _require(ident > state.last_id and state.frames and state.frames[-1][0] == frame,
+            _require(self.options["native"] and ident > state.last_id and state.frames and
+                     state.frames[-1].id == frame,
                      "invalid native entry")
             state.last_id = ident
             state.natives.append((ident, frame))
@@ -333,7 +389,7 @@ class Trace:
                     "name": cur.value(), "new_target" if flags else "this": cur.value()}
         if kind == 11:
             ident, = cur.unpack("I")
-            _require(state.natives and state.frames and state.natives[-1] == (ident, state.frames[-1][0]),
+            _require(state.natives and state.frames and state.natives[-1] == (ident, state.frames[-1].id),
                      "unmatched native return")
             _, frame = state.natives.pop()
             return {"kind": "native_end", "id": ident, "frame": frame,
@@ -348,7 +404,7 @@ class Trace:
             return {"kind": "arguments", "id": ident, "offset": offset,
                     "values": [cur.value() for _ in range(n)]}
         if kind == 13:
-            _require(sid not in self.stats, "duplicate statistics")
+            _require(self.options["stats"] and not state.frames and not state.natives, "invalid statistics")
             self.stats[sid] = dict(zip(_STATS, cur.unpack("5Q")))
             return {"kind": "stats", **self.stats[sid]}
         if kind == 14:
@@ -358,6 +414,8 @@ class Trace:
             task = {"id": ident, "parent": parent, "name": cur.rest().decode("ascii"),
                     "phase": "resume" if flags else "schedule"}
             self.tasks[ident] = dict(task, stream=sid, pid=state.pid)
+            if not flags:
+                self._site(ident, parent, sid, state)
             return {"kind": "task", **task}
         if kind == 15:
             ident, pc = cur.unpack("II")
@@ -372,6 +430,7 @@ class Trace:
             if state.args or state.frames or state.natives:
                 raise IncompleteTrace("unclosed frame, argument list or native call")
         parents = self.tasks.keys() | self.sources.keys() | {0}
+        _require(self._parents <= parents, "missing frame parent")
         for item in self.tasks.values():
             _require(item["parent"] in parents, "missing task parent")
         for source in self.sources.values():
@@ -384,10 +443,32 @@ class Trace:
 
     def lineage(self, ident):
         """Walk from a source or task to its root, including cross-worker links."""
+        active = None
+        seen = set()
         while ident:
+            key = (ident, (active["stream"], active["frame"]) if active else None)
+            _require(key not in seen, "cyclic lineage")
+            seen.add(key)
             if ident in self.sources:
                 node = self.sources[ident].metadata()
             else:
-                node = self.tasks[ident]
+                node = dict(self.tasks[ident])
+            if active and active["source"] == ident and node.get("origin") == "chain":
+                # Skip recursion within a single shared source and recover
+                # the actual caller instead of its first registration.
+                node["registered_parent"] = node["parent"]
+                while active and active["source"] == ident:
+                    node["parent"] = active["parent"]
+                    call_pc = active["call_pc"]
+                    active = self.callers.get((active["stream"], active["caller"]))
+                if active:
+                    node["site"] = {"stream": active["stream"], "frame": active["frame"], "pc": call_pc}
+                if node["parent"] == ident:
+                    node["parent"] = node["registered_parent"]
+            else:
+                site = self.sites.get(ident)
+                active = self.callers[site["stream"], site["frame"]] if site else None
+                if site:
+                    node["site"] = site
             yield node
             ident = node["parent"]

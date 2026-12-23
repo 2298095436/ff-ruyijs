@@ -13,6 +13,7 @@ from .reader import FormatError
 _BRANCHES = {"TableSwitch", "Case", "JumpIfTrue", "JumpIfFalse", "And", "Or", "Coalesce"}
 _CALLS = {"Call", "CallContent", "CallIgnoresRv", "CallIter", "CallContentIter", "New",
           "NewContent", "SuperCall"}
+_SPREAD = {"SpreadCall", "SpreadEval", "StrictSpreadEval", "SpreadNew", "SpreadSuperCall"}
 _LITERALS = {"Zero", "One", "Int8", "Uint16", "Uint24", "Int32", "Double", "True", "False",
              "Null", "String"}
 _COPY = {"GetLocal", "SetLocal", "InitLexical", "GetArg", "GetFrameArg", "SetArg", "CheckLexical",
@@ -28,10 +29,16 @@ _PROPERTY_STORES = {"InitProp", "InitHiddenProp", "InitLockedProp", "SetProp", "
 _PROPERTY_DELETES = {"DelProp", "StrictDelProp", "DelElem", "StrictDelElem"}
 
 
+def _identity(value):
+    if isinstance(value, dict) and value.get("type") == "object":
+        return value.get("id")
+    return None
+
+
 def _property(event, number):
     """Only use recorded identities. Class names and string prefixes can alias."""
     values = event["inputs"]
-    if not values or not isinstance(values[0], dict) or "id" not in values[0]:
+    if not values or not _identity(values[0]):
         return None
     if event["op"] == "InitElemArray":
         key = number
@@ -42,7 +49,7 @@ def _property(event, number):
     if type(key) is float and key.is_integer() and abs(key) < 2**53:
         key = int(key)
     if type(key) in (int, str):
-        return (event["stream"], values[0]["id"], str(key))
+        return (event["stream"], values[0]["id"]), str(key)
     return None
 
 
@@ -158,7 +165,23 @@ class _Frame:
     last: Instruction | None = None
     result: int = 0
     called: list = field(default_factory=list)
+    natives: list = field(default_factory=list)
     mutation: tuple | None = None
+    mapped: dict | None = None
+
+    def observe_return(self, index):
+        # CallJSNative can invoke JS getters, callbacks or another native
+        # recursively. Accumulate edges once per invocation, even for large
+        # numbers of callbacks from one instruction.
+        if self.natives:
+            self.natives[-1][1].append(index)
+        else:
+            self.called.append(index)
+
+    def finish_calls(self):
+        if self.last and self.called:
+            self.last.deps += tuple(self.called)
+        self.called.clear()
 
 
 class Analysis:
@@ -168,10 +191,10 @@ class Analysis:
         self.trace = trace
         self.nodes = {}
         self._frames = {}
-        self._natives = {}
         self._globals = {}
         self._bindings = {}
         self._properties = {}
+        self._native_args = {}
         self.returns = []
         self.max_nodes = max_nodes
         for event in trace:
@@ -199,12 +222,20 @@ class Analysis:
 
     def _consume(self, e):
         kind, sid = e["kind"], e["stream"]
+        if kind == "arguments":
+            # Only native arguments are consumed here. Direct JS calls
+            # already have stack producer IDs, even for equal-valued args.
+            native = self._native_args.get((sid, e["id"]))
+            if native is not None:
+                for value in e["values"]:
+                    self._observe_object(sid, native, value)
+            return
         if kind == "enter":
             caller = self._frames.get((sid, e["caller"]))
             args = ()
             receiver = 0
             direct = bool(e["direct"] and caller and caller.last and caller.last.op in _CALLS
-                          and not caller.called and not caller.last.opaque)
+                          and not caller.called and not caller.natives and not caller.last.opaque)
             if direct:
                 args = caller.last.deps[2:2 + e["argc"]]
                 if len(caller.last.deps) >= 2:
@@ -215,39 +246,49 @@ class Analysis:
             return
         frame = self._frames[sid, e["frame"]]
         if kind == "op":
+            frame.finish_calls()
             self._op(e, frame)
         elif kind == "result":
+            frame.finish_calls()
             if e["error"]:
                 frame.last.opaque = "exception"
             else:
                 self._result(frame.last, e["values"])
+                if frame.last.op in {"Arguments", "Rest"} and e["values"]:
+                    self._capture_args(sid, frame, _identity(e["values"][0]))
                 if frame.mutation:
                     table, key, remove = frame.mutation
-                    if remove:
+                    if remove and e["values"] == [True]:
                         table.pop(key, None)
-                    else:
+                    elif not remove:
                         table[key] = frame.last.index
             frame.mutation = None
-            frame.called.clear()
         elif kind == "native":
             at = frame.last
             node = self._add(Instruction(e["index"], sid, e["frame"], frame.script,
                                          at.pc if at else -1, "Native", at.deps if at else (),
                                          e["name"], opaque="native boundary"))
-            self._natives[sid, e["id"]] = node
+            # Keep each observed write once, even for repeated references.
+            writes = {}
+            self._observe_object(sid, writes, e.get("this"))
+            frame.natives.append((node, [], writes))
+            if e["argc"]:
+                self._native_args[sid, e["id"]] = writes
         elif kind == "native_end":
-            node = self._natives.pop((sid, e["id"]))
+            node, callbacks, writes = frame.natives.pop()
+            self._native_args.pop((sid, e["id"]), None)
+            node.deps += tuple(writes) + tuple(callbacks)
             if e["ok"]:
                 node.values = (e["value"],)
             else:
                 node.opaque = "native exception"
             if frame.last:
-                frame.last.deps += (node.index,)
-                frame.called.append(node.index)
+                frame.observe_return(node.index)
         elif kind == "leave":
             del self._frames[sid, e["frame"]]
             if not e["ok"] or not frame.last:
                 return
+            frame.finish_calls()
             final = frame.last
             self._result(final, [e["value"]])
             self.returns.append(final.index)
@@ -256,10 +297,31 @@ class Analysis:
                 # The child GetArg nodes already point to the actuals used.
                 # Keep boundary inputs for indirect calls, proxies and getters.
                 if frame.direct and not caller.called and final.op in {"Return", "RetRval"}:
-                    caller.last.deps = (final.index,)
-                else:
-                    caller.last.deps += (final.index,)
-                caller.called.append(final.index)
+                    caller.last.deps = ()
+                caller.observe_return(final.index)
+
+    def _capture_args(self, sid, frame, identity):
+        if not identity:
+            return
+        script = self.trace.scripts[sid, frame.script]
+        rest = frame.last.op == "Rest"
+        if rest and not script.formals:
+            return
+        offset = script.formals - 1 if rest else 0
+        fields = self._properties[sid, identity] = {
+            str(i): arg for i, arg in enumerate(frame.arguments[offset:]) if arg
+        }
+        if not rest and script.mapped_args:
+            frame.mapped = fields
+
+    def _observe_object(self, sid, writes, value):
+        # Native code can read any property of an object passed to it.
+        identity = _identity(value)
+        if identity:
+            table = self._properties.get((sid, identity))
+            if table:
+                for index in table.values():
+                    writes[index] = None
 
     def _op(self, e, frame):
         sid = e["stream"]
@@ -286,12 +348,26 @@ class Analysis:
                 producer = frame.result
             else:
                 producer = frame.slots.get(("arg", number))
-                if producer is None and number < len(frame.arguments):
+                if op == "GetArg" and frame.mapped is not None and str(number) in frame.mapped:
+                    producer = frame.mapped[str(number)]
+                elif producer is None and number < len(frame.arguments):
                     producer = frame.arguments[number]
             if producer:
                 inputs = (producer,)
             else:
                 unknown = "frame input"
+        elif op in {"Arguments", "Rest"}:
+            if not self.trace.options["object_ids"]:
+                inputs = frame.arguments
+                unknown = "argument container"
+            elif not frame.direct:
+                unknown = "indirect arguments"
+        elif op in _SPREAD:
+            if len(e["inputs"]) > 2:
+                writes = {}
+                self._observe_object(sid, writes, e["inputs"][2])
+                inputs += tuple(writes)
+            unknown = "spread arguments"
         elif op == "FunctionThis":
             if frame.receiver:
                 inputs = (frame.receiver,)
@@ -319,7 +395,8 @@ class Analysis:
             else:
                 unknown = "environment input"
         elif op in _PROPERTY_LOADS:
-            producer = self._properties.get(_property(e, number))
+            field = _property(e, number)
+            producer = self._properties.get(field[0], {}).get(field[1]) if field else None
             if producer:
                 inputs += (producer,)
             # An accessor, prototype or native mutation can still intervene.
@@ -341,14 +418,25 @@ class Analysis:
                 frame.result = node.index
             else:
                 frame.slots["arg" if op == "SetArg" else "local", number] = node.index
+                if op == "SetArg" and frame.mapped is not None and str(number) in frame.mapped:
+                    frame.mapped[str(number)] = node.index
         elif op in _GLOBAL_STORES and isinstance(atom, str):
             frame.mutation = self._globals, (sid, atom), False
         elif op in {"SetAliasedVar", "InitAliasedLexical"} and e["binding"]:
             frame.mutation = self._bindings, (sid, e["binding"]), False
         elif op in _PROPERTY_STORES or op in _PROPERTY_DELETES:
-            key = _property(e, number)
-            if key is not None:
-                frame.mutation = self._properties, key, op in _PROPERTY_DELETES
+            field = _property(e, number)
+            if field:
+                identity, key = field
+                frame.mutation = self._properties.setdefault(identity, {}), key, op in _PROPERTY_DELETES
+                if op.startswith("Init") and inputs:
+                    # InitProp and InitElem* leave the original receiver on
+                    # the stack. The value flows through its named field only.
+                    stack.append(inputs[0])
+                    if op == "InitElemInc":
+                        stack.append(node.index)
+                    frame.last = node
+                    return
         if op == "Swap":
             stack.extend(reversed(inputs))
         elif op in {"Dup", "Dup2"}:
@@ -356,7 +444,6 @@ class Analysis:
         else:
             stack.extend([node.index] * e["defs"])
         frame.last = node
-        frame.called.clear()
 
     def _root(self, index):
         if index is None and self.returns:
