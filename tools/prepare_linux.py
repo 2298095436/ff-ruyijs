@@ -15,6 +15,7 @@ from donor import Donor
 import compression_native
 from generate import generate
 import image_native
+from keypath import callbacks_unit, engine_units
 import product_sources
 import sanitizer_data
 from provenance import write_if_changed
@@ -78,6 +79,12 @@ def main():
     output += cmake_list("DONOR_LIBRARIES", donor.libraries())
     output += cmake_list("DONOR_LINK_FLAGS", donor.flags("COMPUTED_LDFLAGS") + donor.flags("OS_LIBS"))
     output += cmake_list("DONOR_SOURCE", [donor.src])
+    probes = engine_units(donor, directory / "keypath")
+    callbacks_unit(root, directory / "keypath")
+    output += cmake_list("KEYPATH_ENGINE", [unit for unit, _ in probes])
+    for unit, flags in probes:
+        output += cmake_list("KEYPATH_FLAGS", flags)
+        output += f'set_source_files_properties("{unit}" PROPERTIES COMPILE_OPTIONS "${{KEYPATH_FLAGS}}")\n'
     write_if_changed(directory / "sources.cmake", output, encoding="utf-8")
     write_if_changed(directory / "foreign.cmake", foreign_cmake(root), encoding="utf-8")
     print(f"Prepared {len(sources)} Linux translation units")

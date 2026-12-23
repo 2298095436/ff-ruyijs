@@ -4,6 +4,9 @@
 #include <vector>
 #include "document_model/model.h"
 #include "js/GCVector.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 
 namespace ruyijs::web_observers {
 struct State;
@@ -45,6 +48,9 @@ struct Observer {
   State* owner = nullptr;
   // Existing observer/callback lifetime is unchanged; targets are never roots.
   JS::PersistentRootedObject object, callback;
+#ifdef RUYIJS_KEYPATH
+  keypath::Link registration = keypath::Schedule("mutation", callback.get());
+#endif
   std::vector<Registration> registrations;
   uint64_t nextRegistration = 0;
   JS::PersistentRooted<PendingRecords> pending;

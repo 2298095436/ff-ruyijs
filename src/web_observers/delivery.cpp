@@ -127,6 +127,9 @@ void State::DeliverAll() {
     call[0].setObject(*records);
     call[1].setObject(*self);
     JS::RootedValue ignored(cx);
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope delivery(observer->registration, "mutation", keypath::Current());
+#endif
     if (!JS::Call(cx, JS::UndefinedHandleValue, callback, call, &ignored)) {
       // A throwing callback is reported like any other uncaught microtask
       // exception; it never stops the Context or the other observers.

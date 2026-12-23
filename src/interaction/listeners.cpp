@@ -4,6 +4,22 @@
 #include "jsfriendapi.h"
 
 namespace ruyijs::interaction {
+#ifdef RUYIJS_KEYPATH
+// IDL setters keep the native invoker and its position when the JS handler
+// changes. The invoker may be shared by several elements in one document.
+void RebindHandler(JSContext* cx, JSObject* receiver, JSObject* invoker, JSObject* handler) noexcept {
+  if (!keypath::Enabled()) return;
+  State* state = Owner(cx, receiver, false);
+  auto* target = state ? state->target(receiver) : nullptr;
+  if (!target) return;
+  for (auto& listener : state->listeners) {
+    if (listener->target == target->aggregate.id() && listener->callback == invoker) {
+      listener->registration = keypath::Schedule("event", handler);
+      return;
+    }
+  }
+}
+#endif
 void Realm::SetAbortPorts(const AbortPorts& ports) { state_->abortPorts = ports; }
 // The abort steps of one listener: remove exactly that listener (by id) from
 // its target, so a later add of the same callback is unaffected.
@@ -92,7 +108,13 @@ static bool Change(JSContext* cx, unsigned argc, JS::Value* vp, bool adding) {
   auto listener = std::make_shared<Listener>(cx, callback, target->aggregate.id(), id,
                                             std::move(type), options.capture);
   state->listeners.push_back(listener);
+#ifdef RUYIJS_KEYPATH
+  listener->registration = keypath::Schedule("event", callback);
+#endif
   state->callbacks.emplace(id, [state, listener](domain::DomEvent& event, uint64_t owner) {
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope callbackScope(listener->registration, "event");
+#endif
     state->invoke(listener, event, owner);
   });
   if (signal.isUndefined()) return true;

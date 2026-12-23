@@ -161,6 +161,9 @@ struct Event {
         value(domain::EventType(std::move(key)), bubbles, cancelable) {}
 };
 struct Listener {
+#ifdef RUYIJS_KEYPATH
+  keypath::Link registration;
+#endif
   JS::PersistentRootedObject callback;
   uint64_t target;
   domain::ListenerId id;

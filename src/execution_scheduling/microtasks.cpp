@@ -33,6 +33,13 @@ static bool InvokeMicrotask(JSContext* cx, unsigned argc, JS::Value* vp) {
   args.rval().setUndefined();
   return true;
 }
+#ifdef RUYIJS_KEYPATH
+// queueMicrotask shares the native Promise queue. Identify its trampoline
+// without reading any property of the script's callback.
+const char* PromiseJobKind(JSObject* handler) noexcept {
+  return handler && JS_IsNativeFunction(handler, InvokeMicrotask) ? "microtask" : "promise";
+}
+#endif
 bool EnqueueMicrotask(State& s, JS::HandleValue callback) {
   if (!callback.isObject() || !JS::IsCallable(&callback.toObject()))
     return Error(s.cx, "queueMicrotask requires a callable callback");
@@ -43,6 +50,9 @@ bool EnqueueMicrotask(State& s, JS::HandleValue callback) {
   JS::RootedObject trampoline(s.cx, JS_GetFunctionObject(fn));
   js::SetFunctionNativeReserved(trampoline, 0, JS::PrivateValue(&s));
   js::SetFunctionNativeReserved(trampoline, 1, callback);
+#ifdef RUYIJS_KEYPATH
+  keypath::Scope registration(keypath::CallbackParent(&callback.toObject()));
+#endif
   if (!JS::AddPromiseReactions(s.cx, s.fulfilled, trampoline, nullptr)) return false;
   ++s.microPending;
   ++s.microEnqueued;

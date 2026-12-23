@@ -17,7 +17,9 @@ file(GLOB RUYIJS_SOURCE_INPUTS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*/*.
 file(GLOB RUYIJS_GENERATED_INPUTS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/tools/generated/*.h")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/src/runtime/codec.js"
+  "${PROJECT_SOURCE_DIR}/src/execution_scheduling/callbacks.cpp"
   "${PROJECT_SOURCE_DIR}/tools/generate.py"
+  "${PROJECT_SOURCE_DIR}/tools/keypath.py"
   "${PROJECT_SOURCE_DIR}/tools/prepare_linux.py"
   "${PROJECT_SOURCE_DIR}/tools/prepare_skia_linux.py"
   "${PROJECT_SOURCE_DIR}/tools/product_sources.py"
@@ -54,32 +56,60 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/
 include("${CMAKE_CURRENT_BINARY_DIR}/firefox_skia.cmake")
 target_include_directories(firefox_skia PRIVATE "${RUYIJS_DONOR_OBJ}/dist/include")
 set(SKIA_ROOT "${DONOR_SOURCE}/gfx/skia/skia")
-add_library(ruyijs_objects OBJECT ${RUYIJS_SOURCES})
-target_compile_features(ruyijs_objects PRIVATE cxx_std_20)
-target_include_directories(ruyijs_objects PRIVATE src "${GENERATED}"
+function(product_objects target)
+add_library(${target} OBJECT ${ARGN})
+target_compile_features(${target} PRIVATE cxx_std_20)
+target_include_directories(${target} PRIVATE src "${GENERATED}"
   "${RUYIJS_DONOR_OBJ}/dist/include" "${RUYIJS_DONOR_OBJ}/js/src" "${DONOR_SOURCE}/js/src"
   "${DONOR_SOURCE}/js/src/shell" "${SKIA_ROOT}")
-target_compile_definitions(ruyijs_objects PRIVATE RUYIJS_FIREFOX_SKIA MOZILLA_CLIENT MOZ_HAS_MOZGLUE EXPORT_JS_API)
-target_compile_options(ruyijs_objects PRIVATE -include "${RUYIJS_DONOR_OBJ}/js/src/js-confdefs.h"
+target_compile_definitions(${target} PRIVATE RUYIJS_FIREFOX_SKIA MOZILLA_CLIENT MOZ_HAS_MOZGLUE EXPORT_JS_API)
+target_compile_options(${target} PRIVATE -include "${RUYIJS_DONOR_OBJ}/js/src/js-confdefs.h"
   -fno-rtti -fno-sized-deallocation -fno-aligned-new -fPIC -ffp-contract=off -Wno-deprecated-declarations)
-target_link_libraries(ruyijs_objects PRIVATE PkgConfig::NATIVE firefox_skia)
-target_precompile_headers(ruyijs_objects PRIVATE <jsapi.h> "${PROJECT_SOURCE_DIR}/src/runtime/web_kit.h")
+target_link_libraries(${target} PRIVATE PkgConfig::NATIVE firefox_skia)
+target_precompile_headers(${target} PRIVATE <jsapi.h> "${PROJECT_SOURCE_DIR}/src/runtime/web_kit.h")
+endfunction()
+set(keypath_recorder ${RUYIJS_SOURCES})
+list(FILTER keypath_recorder INCLUDE REGEX "/src/runtime/keypath(_config|_sink)?[.]cpp$")
+list(REMOVE_ITEM RUYIJS_SOURCES ${keypath_recorder})
+product_objects(ruyijs_objects ${RUYIJS_SOURCES})
 set_source_files_properties("${GENERATED}/Unified_cpp_js_src_shell0.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(${DONOR_OBJECTS} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
 add_executable(js $<TARGET_OBJECTS:ruyijs_objects> ${DONOR_OBJECTS})
+# Only these owners contain probes or use extended Callback, Listener or Job layouts.
+# Keep the stock shell's object list, JS archive and hot paths intact.
+string(CONCAT keypath_owners
+  "execution_scheduling/|web_workers/|web_observers/|"
+  "resource_network/(model_async_http[^/]*|async_http|necko_http)[.]cpp|"
+  "runtime/(runtime|worker_mode|api_monitor|evaluation|page_load|module_session)[.]cpp|"
+  "interaction/|browser_environment/window_handlers[.]cpp|"
+  "document_model/event_handlers[.]cpp|web_messaging/|web_crypto/random[.]cpp|"
+  "web_platform/(text_encoder|text_decoder|object_url|blob_parts)[.]cpp")
+set(keypath_sources ${RUYIJS_SOURCES})
+list(FILTER keypath_sources INCLUDE REGEX "/src/(${keypath_owners})")
+list(REMOVE_ITEM keypath_sources "${PROJECT_SOURCE_DIR}/src/execution_scheduling/callbacks.cpp")
+product_objects(keypath_objects ${keypath_sources} "${GENERATED}/keypath/callbacks.cpp" ${keypath_recorder})
+target_compile_definitions(keypath_objects PRIVATE RUYIJS_KEYPATH)
+add_library(keypath_engine OBJECT ${KEYPATH_ENGINE})
+target_compile_features(keypath_engine PRIVATE cxx_std_20)
+target_include_directories(keypath_engine PRIVATE src)
+add_executable(js-keypath
+  "$<FILTER:$<TARGET_OBJECTS:ruyijs_objects>,EXCLUDE,/src/(${keypath_owners})>"
+  $<TARGET_OBJECTS:keypath_objects> $<TARGET_OBJECTS:keypath_engine> ${DONOR_OBJECTS})
 # tools/rust_runtime.py writes this only for a donor whose jsrust keeps Rust's
 # std private (Firefox 159 release builds); tools/build_linux.py runs it first.
 set(RUYIJS_RUST_RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/rust-runtime/libruyijs_rust_runtime.a")
 if(NOT EXISTS "${RUYIJS_RUST_RUNTIME}")
   set(RUYIJS_RUST_RUNTIME "")
 endif()
-target_link_libraries(js PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/urlpattern/target/release/libruyijs_urlpattern.a"
+foreach(shell js js-keypath)
+target_link_libraries(${shell} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/urlpattern/target/release/libruyijs_urlpattern.a"
   "${CMAKE_CURRENT_BINARY_DIR}/compression/libruyijs_cs_zlib.a"
   ${RUYIJS_RUST_RUNTIME} ${DONOR_LIBRARIES} ruyijs_image_native ruyijs_cs_brotli
   PkgConfig::NATIVE firefox_skia pthread dl m)
-target_link_options(js PRIVATE ${DONOR_LINK_FLAGS})
-set_target_properties(js PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/dist"
+target_link_options(${shell} PRIVATE ${DONOR_LINK_FLAGS})
+set_target_properties(${shell} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/dist"
   BUILD_RPATH "$ORIGIN")
+endforeach()
 # The C ABI client: the same POSIX sources macOS builds (tools/client.py).
 add_library(ruyijs_client SHARED src/client/api.cpp src/client/transport.cpp src/client/lifecycle.cpp)
 target_compile_features(ruyijs_client PRIVATE cxx_std_20)

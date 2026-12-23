@@ -61,6 +61,9 @@ bool PollServices(State& s, bool* delivered) {
     }
     s.serviceCursor = (s.serviceCursor + i + 1) % s.services.size();
     *delivered = true;
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope serviceScope(UnwrapService(frame));
+#endif
     if (!frame.empty() && frame[0] == kServiceRequest) {
       std::string reply;
       if (!entry.record.service.owner || !entry.record.service.request ||

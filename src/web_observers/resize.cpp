@@ -306,6 +306,9 @@ void State::DeliverResizes() {
     call[0].setObject(*entries);
     call[1].setObject(*self);
     JS::RootedValue ignored(cx);
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope delivery(observer->registration, "resize", keypath::Current());
+#endif
     if (!JS::Call(cx, JS::UndefinedHandleValue, callback, call, &ignored)) {
       CaptureOperationFailure(cx);
       JS_ClearPendingException(cx);

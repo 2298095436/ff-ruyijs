@@ -6,6 +6,9 @@ the POSIX process, pipe and socket layer that macOS uses.
 
 The same facts are written in [linux.zh-CN.md](linux.zh-CN.md).
 
+The [optional keypath trace](keypath-trace.zh-CN.md) uses a separate Linux
+executable. The standard shell contains no keypath instrumentation.
+
 ## Platform backends
 
 | Component | Linux backend |
@@ -31,7 +34,7 @@ The PyPI wheel is built by `.github/workflows/build-linux.yml` on Ubuntu 24.04. 
 ```sh
 ci/linux/build.sh deps     # apt packages, clang 21 (apt.llvm.org), cbindgen
 ci/linux/build.sh donor    # SpiderMonkey objdir -> obj/js-linux
-ci/linux/build.sh shell    # dist/js and dist/libruyijs_client.so
+ci/linux/build.sh shell    # dist/js, dist/js-keypath and dist/libruyijs_client.so
 ci/linux/build.sh necko    # NSS/NSPR, libnecko_core, Neqo and the Necko helper (Python 3.14)
 ci/linux/build.sh wheel    # wheelhouse/ruyijs-*-manylinux_2_39_x86_64.whl
 ci/linux/build.sh test     # installs the wheel in a fresh venv and runs the smoke tests

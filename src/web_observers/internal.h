@@ -28,6 +28,9 @@ struct State;
 struct Intersection {
   State* owner = nullptr;
   JS::PersistentRootedObject object, callback, cachedThresholds;
+#ifdef RUYIJS_KEYPATH
+  keypath::Link registration = keypath::Schedule("intersection", callback.get());
+#endif
   NodeKey root;  // Null key = implicit root.
   DomString rootMargin, scrollMargin;
   std::vector<double> thresholds;
@@ -50,6 +53,9 @@ struct ResizeObservation {
 struct Resize {
   State* owner = nullptr;
   JS::PersistentRootedObject object, callback;
+#ifdef RUYIJS_KEYPATH
+  keypath::Link registration = keypath::Schedule("resize", callback.get());
+#endif
   std::vector<ResizeObservation> targets;
   std::vector<NodeKey> queued;
   bool scheduled = false;

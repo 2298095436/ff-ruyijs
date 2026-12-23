@@ -9,9 +9,15 @@
 #include "js/TypeDecls.h"
 #include "interaction/close_watcher_ports.h"
 #include "interaction/abort_ports.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 
 namespace ruyijs { class PageHelpers; }
 namespace ruyijs::interaction {
+#ifdef RUYIJS_KEYPATH
+void RebindHandler(JSContext* cx, JSObject* receiver, JSObject* invoker, JSObject* handler) noexcept;
+#endif
 enum class PathResult { NotOwned, Ready, Failure };
 using PathResolver = PathResult (*)(void*, JS::HandleObject, JS::HandleString, bool,
                                    JS::MutableHandleObjectVector, std::vector<uint8_t>*);

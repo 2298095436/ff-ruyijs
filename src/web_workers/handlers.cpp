@@ -1,4 +1,7 @@
 #include "web_workers/handlers.h"
+#ifdef RUYIJS_KEYPATH
+#include "interaction/realm.h"
+#endif
 #include "web_workers/state.h"
 #include "web_workers/error_event.h"
 #include "runtime/page_helpers.h"
@@ -81,6 +84,11 @@ bool Set(JSContext* cx, unsigned argc, JS::Value* vp) {
     if (!fn) return false;
     callback.setObject(*fn); JS::SetReservedSlot(store, index + kCount, callback);
   }
+#ifdef RUYIJS_KEYPATH
+  keypath::Scope assign(value.isObject() ? keypath::CallbackParent(&value.toObject()) : keypath::Link{});
+  if (old.isObject() && value.isObject() && self.isObject())
+    interaction::RebindHandler(cx, &self.toObject(), &callback.toObject(), &value.toObject());
+#endif
   if (old.isNull() != value.isNull()) {
     JS::RootedValue method(cx, JS::GetReservedSlot(store, value.isNull() ? kRemove : kAdd));
     JS::RootedString type(cx, JS_NewStringCopyZ(cx, kNames[index] + 2));

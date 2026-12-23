@@ -1,4 +1,7 @@
 #include "web_messaging/state.h"
+#ifdef RUYIJS_KEYPATH
+#include "interaction/realm.h"
+#endif
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "js/CallAndConstruct.h"
@@ -53,7 +56,14 @@ bool SetHandler(JSContext* cx, unsigned argc, JS::Value* vp) {
     callback.setObject(*function);
     JS::SetReservedSlot(port, MessageHandler + which, callback);
   }
+#ifdef RUYIJS_KEYPATH
+  if (old.isObject() && value.isObject())
+    interaction::RebindHandler(cx, port, &callback.toObject(), &value.toObject());
+#endif
   if (old.isNull() != value.isNull()) {
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope assign(value.isObject() ? keypath::CallbackParent(&value.toObject()) : keypath::Link{});
+#endif
     JS::RootedString type(cx, JS_NewStringCopyZ(cx, which ? "messageerror" : "message"));
     if (!type) return false;
     JS::RootedValueArray<2> parameters(cx);
