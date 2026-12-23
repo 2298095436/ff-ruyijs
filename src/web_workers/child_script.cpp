@@ -1,5 +1,8 @@
 #include "web_workers/child.h"
 #include "web_workers/bootstrap.h"
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/recorder.h"
+#endif
 #include "runtime/exception_capture.h"
 #include "jsapi.h"
 #include "js/CompilationAndEvaluation.h"
@@ -41,13 +44,16 @@ bool Child::EvaluateStartup(std::string_view frame, const ChildStartup& startup)
   if (!text.init(cx_, source.data(), source.size(), JS::SourceOwnership::Borrowed)) return false;
   JS::RootedScript script(cx_, JS::Compile(cx_, options, text));
   if (!script) {
+#ifdef RUYIJS_BYTECODE
+    bytecode::FailedWorker(url, source, false);
+#endif
     JS_ClearPendingException(cx_);
     closed_ = true;
     // A service worker reports evaluation failures apart from load failures ('\x1d').
     return pipe_.Queue(std::string(1, service() ? '\x1d' : '\x04'));
   }
 #ifdef RUYIJS_KEYPATH
-  keypath::Scope startupScope(keypath::Script(script, url, keypath::Current()));
+  keypath::Scope startupScope(keypath::Script(script, url, keypath::Current(), "worker"));
 #endif
   if (!JS_ExecuteScript(cx_, script)) {
     CaptureOperationFailure(cx_);

@@ -1,5 +1,8 @@
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath_sink.h"
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/sink.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -353,9 +356,15 @@ void Start(bool worker) {
 
 Process::Process(bool worker) noexcept {
   try { Start(worker); } catch (...) { /* Optional diagnostics fail closed. */ }
+#ifdef RUYIJS_BYTECODE
+  bytecode::Start(worker);
+#endif
 }
 
 Process::~Process() {
+#ifdef RUYIJS_BYTECODE
+  bytecode::Finish();
+#endif
   Sink* sink = active.exchange(nullptr);
   if (!sink) return;
   if (!sink->worker) {
@@ -381,6 +390,10 @@ const Config* Settings() noexcept {
   auto* sink = active.load();
   return sink && Recording(*sink) ? &sink->config : nullptr;
 }
+
+#ifdef RUYIJS_BYTECODE
+bool LinksEnabled() noexcept { return bytecode::Active() || Enabled(); }
+#endif
 
 bool Enabled() noexcept {
   auto* sink = active.load();

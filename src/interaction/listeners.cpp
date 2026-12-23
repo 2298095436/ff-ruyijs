@@ -8,7 +8,7 @@ namespace ruyijs::interaction {
 // IDL setters keep the native invoker and its position when the JS handler
 // changes. The invoker may be shared by several elements in one document.
 void RebindHandler(JSContext* cx, JSObject* receiver, JSObject* invoker, JSObject* handler) noexcept {
-  if (!keypath::Enabled()) return;
+  if (!keypath::LinksEnabled()) return;
   State* state = Owner(cx, receiver, false);
   auto* target = state ? state->target(receiver) : nullptr;
   if (!target) return;

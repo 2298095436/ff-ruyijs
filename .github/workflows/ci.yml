@@ -26,6 +26,9 @@ jobs:
       - name: Keypath recorder limits and concurrency
         timeout-minutes: 3
         run: timeout -k 5s 120s python ci/keypath_sink_check.py
+      - name: Bytecode recorder limits and concurrency
+        timeout-minutes: 3
+        run: timeout -k 5s 120s python ci/bytecode_sink_check.py
       - name: pyflakes
         run: |
           python -m pip install --quiet pyflakes

@@ -104,6 +104,8 @@ def main():
     parser.add_argument("--donor-obj", type=Path, default=os.environ.get("RUYIJS_DONOR_OBJ"), required=not os.environ.get("RUYIJS_DONOR_OBJ"))
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 4))
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--bytecode-only", action="store_true",
+                        help="build only js-bytecode in a separate build directory")
     parser.add_argument("--dependencies-only", action="store_true")
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or args.jobs < 1:
@@ -112,7 +114,16 @@ def main():
     donor = Donor(args.donor_obj)
     if donor.windows:
         parser.error("a Linux donor build is required")
-    build = (args.build_dir or root / "build/linux").resolve()
+    default = "build/bytecode-linux" if args.bytecode_only else "build/linux"
+    build = (args.build_dir or root / default).resolve()
+    if args.bytecode_only:
+        if build == root or build.is_relative_to(root / "dist") or build.is_relative_to(root / "build/linux"):
+            parser.error("js-bytecode needs a dedicated build directory outside dist and build/linux")
+        if (build / "dist").is_symlink():
+            parser.error("the bytecode output directory must not be a symlink")
+    cache = build / "CMakeCache.txt"
+    if cache.exists() and ("RUYIJS_BYTECODE_ONLY:BOOL=ON" in cache.read_text()) != args.bytecode_only:
+        parser.error("do not reuse a build directory across shell variants")
     build.mkdir(parents=True, exist_ok=True)
     build_urlpattern(root, donor, build)
     build_compression(root, donor, build)
@@ -125,13 +136,15 @@ def main():
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DCMAKE_C_COMPILER=" + os.environ.get("CC", "clang"),
                     "-DCMAKE_CXX_COMPILER=" + os.environ.get("CXX", "clang++"),
+                    "-DRUYIJS_BYTECODE_ONLY=" + ("ON" if args.bytecode_only else "OFF"),
                     "-DRUYIJS_DONOR_OBJ=" + str(donor.obj)], check=True)
     # Ninja finishes independent translation units after an error, preserving
     # useful compiler-cache entries and reporting all diagnostics in one run.
     subprocess.run(["cmake", "--build", str(build), "--parallel", str(args.jobs), "--", "-k", "0"], check=True)
-    for shell in ("js", "js-keypath"):
-        subprocess.run(["strip", "--strip-debug", str(root / "dist" / shell)], check=True)
-        subprocess.run([str(root / "dist" / shell), "--version"], check=True, timeout=20)
+    outputs = [build / "dist/js-bytecode"] if args.bytecode_only else [root / "dist/js", root / "dist/js-keypath"]
+    for shell in outputs:
+        subprocess.run(["strip", "--strip-debug", str(shell)], check=True)
+        subprocess.run([str(shell), "--version"], check=True, timeout=20)
     return 0
 
 

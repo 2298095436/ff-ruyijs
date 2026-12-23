@@ -8,6 +8,9 @@ The same facts are written in [linux.zh-CN.md](linux.zh-CN.md).
 
 The [optional keypath trace](keypath-trace.zh-CN.md) uses a separate Linux
 executable. The standard shell contains no keypath instrumentation.
+The [bytecode recorder](bytecode-trace.zh-CN.md) uses a third executable.
+For a wheel that includes it, run `ci/linux/build.sh bytecode` after the shell step and
+export `RUYIJS_BUNDLE_BYTECODE="$PWD/build/bytecode-linux/dist/js-bytecode"` before the wheel and test steps.
 
 ## Platform backends
 

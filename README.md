@@ -216,6 +216,9 @@ with Context() as context:
 
 ### Errors and logs
 
+This branch's Linux wheel also supports [selective bytecode recording and offline analysis](docs/bytecode-trace.zh-CN.md).
+It can run independently or alongside the [JSONL keypath recorder](docs/keypath-trace.zh-CN.md).
+
 JavaScript exceptions surface as `JSError` with name, message, and stack. `console_log()` and `net_log()` return the captured console and network records.
 
 ```python

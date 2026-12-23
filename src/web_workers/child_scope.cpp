@@ -9,6 +9,9 @@
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath.h"
 #endif
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/recorder.h"
+#endif
 #include "document_model/exception.h"
 #include "runtime/binding_order.h"
 #include "runtime/page_helpers.h"
@@ -58,7 +61,10 @@ bool Child::ImportScripts(const JS::CallArgs& args) {
 #ifdef RUYIJS_KEYPATH
     if (!script.init(cx_, source.data(), source.size(), JS::SourceOwnership::Borrowed)) return false;
     JS::RootedScript compiled(cx_, JS::Compile(cx_, options, script));
-    keypath::Scope importScope(keypath::Script(compiled, url, keypath::Current()));
+#ifdef RUYIJS_BYTECODE
+    if (!compiled) bytecode::FailedWorker(url, source, true);
+#endif
+    keypath::Scope importScope(keypath::Script(compiled, url, keypath::Current(), "import"));
     if (!compiled || !JS_ExecuteScript(cx_, compiled, &ignored)) return false;
 #else
     if (!script.init(cx_, source.data(), source.size(), JS::SourceOwnership::Borrowed) ||

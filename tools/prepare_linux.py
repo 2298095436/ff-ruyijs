@@ -60,6 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--donor-obj", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--bytecode", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     donor = Donor(args.donor_obj)
@@ -79,7 +80,11 @@ def main():
     output += cmake_list("DONOR_LIBRARIES", donor.libraries())
     output += cmake_list("DONOR_LINK_FLAGS", donor.flags("COMPUTED_LDFLAGS") + donor.flags("OS_LIBS"))
     output += cmake_list("DONOR_SOURCE", [donor.src])
-    probes = engine_units(donor, directory / "keypath")
+    if args.bytecode:
+        from bytecode_probes import bytecode_units
+        probes = bytecode_units(donor, directory / "bytecode")
+    else:
+        probes = engine_units(donor, directory / "keypath")
     callbacks_unit(root, directory / "keypath")
     output += cmake_list("KEYPATH_ENGINE", [unit for unit, _ in probes])
     for unit, flags in probes:

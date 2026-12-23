@@ -136,6 +136,19 @@ jobs:
       - name: Build dist/js, dist/js-keypath and libruyijs_client.so
         run: ci/linux/build.sh shell
 
+      - name: Build and check the independent bytecode shell
+        run: |
+          ci/linux/build.sh bytecode
+          echo "RUYIJS_BUNDLE_BYTECODE=$GITHUB_WORKSPACE/build/bytecode-linux/dist/js-bytecode" >> "$GITHUB_ENV"
+
+      - name: Upload bytecode shell
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ruyijs-linux-bytecode
+          path: build/bytecode-linux/dist/js-bytecode
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload compiled native runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -176,6 +189,17 @@ jobs:
       - name: Test the installed wheel
         timeout-minutes: 20
         run: ci/linux/build.sh test
+
+      - name: Upload bytecode acceptance and runtime digests
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bytecode-check-linux
+          path: |
+            ${{ runner.temp }}/bytecode-check.log
+            ${{ runner.temp }}/runtime-sha256.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload synthetic trace evidence
         if: always()
@@ -237,5 +261,7 @@ jobs:
             obj/js-linux/config.log
             build/linux/CMakeFiles/CMakeConfigureLog.yaml
             build/linux/.ninja_log
+            build/bytecode-linux/CMakeFiles/CMakeConfigureLog.yaml
+            build/bytecode-linux/.ninja_log
           if-no-files-found: ignore
           retention-days: 7

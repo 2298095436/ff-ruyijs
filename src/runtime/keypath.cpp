@@ -1,5 +1,8 @@
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath_sink.h"
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/recorder.h"
+#endif
 
 #include "js/String.h"
 #include "vm/BoundFunctionObject.h"
@@ -55,19 +58,25 @@ Link Blob(std::string_view url) noexcept {
 }  // namespace
 
 Session::Session(JSContext* cx) noexcept {
+#ifdef RUYIJS_BYTECODE
+  bytecode::OpenSession(cx);
+#endif
   if (Settings()) {
     try { context = new Context{cx, {}, {}}; } catch (...) {}
   }
 }
 
 Session::~Session() {
+#ifdef RUYIJS_BYTECODE
+  bytecode::CloseSession();
+#endif
   delete context;
   context = nullptr;
   current = {};
   outerActivation = nullptr;
 }
 
-Link Current() noexcept {
+static Link JsonCurrent() noexcept {
   if (!Enabled()) return {};
   if (!context || context->scripts.empty()) return current;
   // A Function created inside the currently running scope can already be
@@ -88,6 +97,14 @@ Link Current() noexcept {
   return current;
 }
 
+Link Current() noexcept {
+  auto link = JsonCurrent();
+#ifdef RUYIJS_BYTECODE
+  link.source = bytecode::Current();
+#endif
+  return link;
+}
+
 // An exported callback may be handed to a scheduler by a different script.
 // Read only existing function metadata. No property access or delazification.
 static Link CallbackLink(Link parent, JSObject* callback) noexcept {
@@ -106,27 +123,48 @@ static Link CallbackLink(Link parent, JSObject* callback) noexcept {
 }
 
 Link CallbackParent(JSObject* callback) noexcept {
-  return CallbackLink(Current(), callback);
+  auto link = CallbackLink(JsonCurrent(), callback);
+#ifdef RUYIJS_BYTECODE
+  link.source = bytecode::Callback(callback);
+#endif
+  return link;
 }
 
 Link Schedule(const char* kind, JSObject* callback) noexcept {
   Link parent = callback ? CallbackParent(callback) : Current();
-  return parent ? Emit(parent, "schedule", kind) : Link{};
+  Link result = parent.trace ? Emit(parent, "schedule", kind) : Link{};
+#ifdef RUYIJS_BYTECODE
+  result.source = bytecode::Task(parent.source, kind, false);
+#endif
+  return result;
 }
 
-Link EnqueuePromise(Link registered, JSObject* handler) noexcept {
+static Link JsonPromise(Link registered, JSObject* handler) noexcept {
   // An unrelated resolver must neither colour a foreign reaction nor erase
   // its registration. A same-chain resolution links successive .then jobs.
   registered = CallbackLink(registered, handler);
   if (!registered) return {};
-  auto resolver = Current();
+  auto resolver = JsonCurrent();
   if (resolver.trace == registered.trace && resolver.span > registered.span)
     registered = resolver;
   return Emit(registered, "schedule", execution_scheduling::PromiseJobKind(handler));
 }
 
+Link EnqueuePromise(Link registered, JSObject* handler) noexcept {
+  auto result = JsonPromise({registered.trace, registered.span}, handler);
+#ifdef RUYIJS_BYTECODE
+  auto source = registered.source ? registered.source : bytecode::Callback(handler, false);
+  if (source) result.source = bytecode::Task(source, execution_scheduling::PromiseJobKind(handler), false);
+#endif
+  return result;
+}
+
 Scope::Scope(Link parent, const char* resume, Link trigger) noexcept
     : previous_(current), previousActivation_(outerActivation) {
+#ifdef RUYIJS_BYTECODE
+  previousSource_ = bytecode::Exchange(resume ? bytecode::Task(parent.source, resume, true) : parent.source);
+  parent.source = 0;
+#endif
   // The listener registration and the dispatch can be different branches of
   // the same trace. Keep both edges without colouring a foreign listener.
   if (parent && resume && !std::strcmp(resume, "event")) trigger = Current();
@@ -134,11 +172,14 @@ Scope::Scope(Link parent, const char* resume, Link trigger) noexcept
   current = parent && resume ? Emit(parent, "resume", resume, {}, false, trigger) : parent;
 }
 Scope::~Scope() {
+#ifdef RUYIJS_BYTECODE
+  bytecode::Exchange(previousSource_);
+#endif
   current = previous_;
   outerActivation = previousActivation_;
 }
 
-Link Script(JSScript* script, std::string_view url, Link parent) noexcept {
+static Link JsonScript(JSScript* script, std::string_view url, Link parent) noexcept {
   const auto* config = Settings();
   if (!script || !context || !config || !Enabled()) return {};
   if (!parent) parent = Blob(url);
@@ -146,9 +187,17 @@ Link Script(JSScript* script, std::string_view url, Link parent) noexcept {
   return Remember(script->scriptSource()->id(), Emit(parent, "script", parent ? "child" : "root", url));
 }
 
+Link Script(JSScript* script, std::string_view url, Link parent, const char* kind) noexcept {
+  auto result = JsonScript(script, url, {parent.trace, parent.span});
+#ifdef RUYIJS_BYTECODE
+  result.source = bytecode::Source(script, url, parent.source, kind);
+#endif
+  return result;
+}
+
 Link Derive(uint32_t source, const char* kind) noexcept {
   if (!context || !Enabled()) return {};
-  Link parent = Current();
+  Link parent = JsonCurrent();
   if (!parent) return {};
   auto link = Remember(source, Emit(parent, "derive", kind));
   if (link) context->lastDerived = link.span;
@@ -157,16 +206,23 @@ Link Derive(uint32_t source, const char* kind) noexcept {
 
 void EvalLiteral() noexcept {
   // TryEvalJSON succeeds without creating a ScriptSource or running JS.
-  if (auto parent = Current()) Emit(parent, "derive", "eval");
+  if (auto parent = JsonCurrent()) Emit(parent, "derive", "eval");
 }
 
 void RememberBlob(std::string_view url, Link parent) noexcept {
+#ifdef RUYIJS_BYTECODE
+  bytecode::BlobURL(url, parent.source);
+  parent.source = 0;
+#endif
   if (!parent || !context || !Enabled() || context->blobs.size() >= 4096 || url.size() > 4096)
     return;
   try { context->blobs.emplace(url, Emit(parent, "derive", "blob")); } catch (...) {}
 }
 
 void ForgetBlob(std::string_view url) noexcept {
+#ifdef RUYIJS_BYTECODE
+  bytecode::Revoke(url);
+#endif
   if (!context) return;
   auto it = context->blobs.find(url);
   if (it != context->blobs.end()) context->blobs.erase(it);
@@ -174,8 +230,12 @@ void ForgetBlob(std::string_view url) noexcept {
 
 Link WorkerParent(std::string_view url) noexcept {
   Link parent = Blob(url);
-  if (!parent) parent = Current();
-  return parent ? Emit(parent, "schedule", "worker", url) : Link{};
+  if (!parent) parent = JsonCurrent();
+  auto result = parent ? Emit(parent, "schedule", "worker", url) : Link{};
+#ifdef RUYIJS_BYTECODE
+  result.source = bytecode::Worker(url);
+#endif
+  return result;
 }
 
 bool Selected(uint32_t source) noexcept { return Enabled() && Lookup(source); }
@@ -199,12 +259,12 @@ static const Config* SampleLeaf() noexcept {
 }
 
 void Boundary(const char* kind, std::string_view name) noexcept {
-  if (Link parent = Current(); parent && SampleLeaf()) Emit(parent, kind, name);
+  if (Link parent = JsonCurrent(); parent && SampleLeaf()) Emit(parent, kind, name);
 }
 
 StringBoundary::StringBoundary(const char* kind, const char* name) noexcept
     : kind_(kind), name_(name) {
-  if (Link parent = Current()) {
+  if (Link parent = JsonCurrent()) {
     if (const auto* config = SampleLeaf()) {
       if (config->payloads) parent_ = parent;
       else Emit(parent, kind, name);
@@ -240,7 +300,7 @@ void StringBoundary::Capture(std::u16string_view text) noexcept {
 
 void Access(const char* iface, const char* member, int type) noexcept {
   if (type == 0) {
-    if (Link parent = Current()) {
+    if (Link parent = JsonCurrent()) {
       char name[96];
       std::snprintf(name, sizeof(name), "%.42s.%.52s", iface, member);
       const auto* config = Settings();
@@ -256,7 +316,7 @@ void Access(const char* iface, const char* member, int type) noexcept {
 }
 
 void Send(std::string_view method, std::string_view url) noexcept {
-  Link parent = Current();
+  Link parent = JsonCurrent();
   lastSend = parent ? Emit(parent, "necko.send", method, url, true) : Link{};
 }
 

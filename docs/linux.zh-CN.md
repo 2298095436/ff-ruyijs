@@ -6,6 +6,9 @@
 同一份事实的英文版在 [linux.md](linux.md)。
 
 [选择性关键链路 Trace](keypath-trace.zh-CN.md) 默认关闭，只在显式配置后使用独立的 Linux 可执行文件。
+[微观字节码 Trace](bytecode-trace.zh-CN.md) 使用第三个独立可执行文件。为 wheel 加入此功能时，
+在 shell 步骤之后执行 `ci/linux/build.sh bytecode`，在 wheel 和 test 步骤前执行
+`export RUYIJS_BUNDLE_BYTECODE="$PWD/build/bytecode-linux/dist/js-bytecode"`。
 
 ## 平台后端
 

@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.24)
 project(ruyijs LANGUAGES C CXX)
+option(RUYIJS_BYTECODE_ONLY "Build only the isolated bytecode shell" OFF)
+if(RUYIJS_BYTECODE_ONLY)
+  if(CMAKE_CURRENT_BINARY_DIR STREQUAL PROJECT_SOURCE_DIR OR
+     CMAKE_CURRENT_BINARY_DIR STREQUAL "${PROJECT_SOURCE_DIR}/build/linux")
+    message(FATAL_ERROR "Use a dedicated build directory for js-bytecode")
+  endif()
+  set(probe_args --bytecode)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/tools/bytecode_probes.py")
+endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "CMakeLists.txt builds the Linux runtime; Windows and macOS use tools/build.py")
 endif()
@@ -28,7 +38,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${RUYIJS_DONOR_OBJ}/config.status.json"
   ${RUYIJS_GENERATED_INPUTS})
 execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/prepare_linux.py"
-  --donor-obj "${RUYIJS_DONOR_OBJ}" --output "${GENERATED}" COMMAND_ERROR_IS_FATAL ANY)
+  --donor-obj "${RUYIJS_DONOR_OBJ}" --output "${GENERATED}" ${probe_args} COMMAND_ERROR_IS_FATAL ANY)
 include("${GENERATED}/sources.cmake")
 # AVIF (libavif, dav1d, libyuv) and Brotli: the frozen vendor/ sources that
 # tools/image_native.py and tools/compression_native.py compile on Windows and
@@ -74,7 +84,16 @@ list(REMOVE_ITEM RUYIJS_SOURCES ${keypath_recorder})
 product_objects(ruyijs_objects ${RUYIJS_SOURCES})
 set_source_files_properties("${GENERATED}/Unified_cpp_js_src_shell0.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(${DONOR_OBJECTS} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_executable(js $<TARGET_OBJECTS:ruyijs_objects> ${DONOR_OBJECTS})
+if(RUYIJS_BYTECODE_ONLY)
+  set(shells js-bytecode)
+  set(probe_shell js-bytecode)
+  set(shell_directory "${CMAKE_CURRENT_BINARY_DIR}/dist")
+else()
+  add_executable(js $<TARGET_OBJECTS:ruyijs_objects> ${DONOR_OBJECTS})
+  set(shells js js-keypath)
+  set(probe_shell js-keypath)
+  set(shell_directory "${PROJECT_SOURCE_DIR}/dist")
+endif()
 # Only these owners contain probes or use extended Callback, Listener or Job layouts.
 # Keep the stock shell's object list, JS archive and hot paths intact.
 string(CONCAT keypath_owners
@@ -85,6 +104,9 @@ string(CONCAT keypath_owners
   "document_model/event_handlers[.]cpp|web_messaging/|web_crypto/random[.]cpp|"
   "web_platform/(text_encoder|text_decoder|object_url|blob_parts)[.]cpp")
 set(keypath_sources ${RUYIJS_SOURCES})
+if(RUYIJS_BYTECODE_ONLY)
+  string(APPEND keypath_owners "|web_platform/realm[.]cpp")
+endif()
 list(FILTER keypath_sources INCLUDE REGEX "/src/(${keypath_owners})")
 list(REMOVE_ITEM keypath_sources "${PROJECT_SOURCE_DIR}/src/execution_scheduling/callbacks.cpp")
 product_objects(keypath_objects ${keypath_sources} "${GENERATED}/keypath/callbacks.cpp" ${keypath_recorder})
@@ -92,7 +114,15 @@ target_compile_definitions(keypath_objects PRIVATE RUYIJS_KEYPATH)
 add_library(keypath_engine OBJECT ${KEYPATH_ENGINE})
 target_compile_features(keypath_engine PRIVATE cxx_std_20)
 target_include_directories(keypath_engine PRIVATE src)
-add_executable(js-keypath
+if(RUYIJS_BYTECODE_ONLY)
+  target_sources(keypath_objects PRIVATE
+    native/bytecode/recorder.cpp native/bytecode/sink.cpp)
+  foreach(target keypath_objects keypath_engine)
+    target_include_directories(${target} PRIVATE native)
+    target_compile_definitions(${target} PRIVATE RUYIJS_BYTECODE)
+  endforeach()
+endif()
+add_executable(${probe_shell}
   "$<FILTER:$<TARGET_OBJECTS:ruyijs_objects>,EXCLUDE,/src/(${keypath_owners})>"
   $<TARGET_OBJECTS:keypath_objects> $<TARGET_OBJECTS:keypath_engine> ${DONOR_OBJECTS})
 # tools/rust_runtime.py writes this only for a donor whose jsrust keeps Rust's
@@ -101,15 +131,18 @@ set(RUYIJS_RUST_RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/rust-runtime/libruyijs_rust
 if(NOT EXISTS "${RUYIJS_RUST_RUNTIME}")
   set(RUYIJS_RUST_RUNTIME "")
 endif()
-foreach(shell js js-keypath)
+foreach(shell IN LISTS shells)
 target_link_libraries(${shell} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/urlpattern/target/release/libruyijs_urlpattern.a"
   "${CMAKE_CURRENT_BINARY_DIR}/compression/libruyijs_cs_zlib.a"
   ${RUYIJS_RUST_RUNTIME} ${DONOR_LIBRARIES} ruyijs_image_native ruyijs_cs_brotli
   PkgConfig::NATIVE firefox_skia pthread dl m)
 target_link_options(${shell} PRIVATE ${DONOR_LINK_FLAGS})
-set_target_properties(${shell} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/dist"
+set_target_properties(${shell} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${shell_directory}"
   BUILD_RPATH "$ORIGIN")
 endforeach()
+if(RUYIJS_BYTECODE_ONLY)
+  return()
+endif()
 # The C ABI client: the same POSIX sources macOS builds (tools/client.py).
 add_library(ruyijs_client SHARED src/client/api.cpp src/client/transport.cpp src/client/lifecycle.cpp)
 target_compile_features(ruyijs_client PRIVATE cxx_std_20)

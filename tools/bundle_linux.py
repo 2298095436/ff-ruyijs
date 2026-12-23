@@ -127,7 +127,7 @@ def libraries(target):
     if not patchelf:
         raise RuntimeError('Install patchelf before bundling Linux')
     binaries = [p for p in target.rglob('*') if p.is_file() and not p.is_symlink() and
-                ('.so' in p.name or p.name in ('js', 'js-keypath', 'python3'))]
+                ('.so' in p.name or p.name in ('js', 'js-keypath', 'js-bytecode', 'python3'))]
     lib = target / 'lib'
     lib.mkdir(exist_ok=True)
     for binary in binaries:
@@ -175,6 +175,14 @@ def bundle(project, target):
     for name in ('js', 'js-keypath', 'libruyijs_client.so'):
         shutil.copy2(project / 'dist' / name, target / 'dist' / name)
         command('strip', '--strip-debug', target / 'dist' / name)
+    # A stock build must never pick up a stale instrumented shell by accident.
+    bytecode = os.environ.get('RUYIJS_BUNDLE_BYTECODE')
+    if bytecode:
+        source = Path(bytecode).resolve(strict=True)
+        if source.name != 'js-bytecode' or not os.access(source, os.X_OK):
+            raise ValueError('RUYIJS_BUNDLE_BYTECODE must name an executable js-bytecode')
+        shutil.copy2(source, target / 'dist/js-bytecode')
+        command('strip', '--strip-debug', target / 'dist/js-bytecode')
     shutil.copy2(project / 'src/client/ruyijs.h', target / 'dist/ruyijs.h')
     for name in ('LICENSE', 'NOTICE', 'COMMERCIAL-LICENSE.md'):
         shutil.copy2(project / name, target / name)

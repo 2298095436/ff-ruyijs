@@ -65,11 +65,17 @@ bool CreateObjectUrl(JSContext* cx, unsigned argc, JS::Value* vp) {
                               : !state.objectUrls->Retain(object, bytes, url, origin, state.objectUrlOwner))
     return false;
   auto parent = keypath::Current();
-  if (!parent && JS::GetClass(object) == &kBlobClass) {
+  if (JS::GetClass(object) == &kBlobClass) {
     const auto trace = JS::GetReservedSlot(object, kFileSlotName);
     const auto span = JS::GetReservedSlot(object, kFileSlotModified);
-    if (trace.isInt32() && span.isInt32())
-      parent = {uint32_t(trace.toInt32()), uint32_t(span.toInt32())};
+    if (!parent.trace && trace.isInt32() && span.isInt32()) {
+      parent.trace = uint32_t(trace.toInt32());
+      parent.span = uint32_t(span.toInt32());
+    }
+#ifdef RUYIJS_BYTECODE
+    const auto source = JS::GetReservedSlot(object, kBlobSlotCount);
+    if (source.isInt32() && source.toInt32()) parent.source = uint32_t(source.toInt32());
+#endif
   }
   keypath::RememberBlob(url, parent);
   return true;

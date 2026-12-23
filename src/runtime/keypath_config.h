@@ -6,6 +6,7 @@
 
 namespace ruyijs::keypath {
 using Patterns = std::vector<std::string>;
+bool ParsePatterns(std::string_view text, Patterns& patterns);
 
 struct Config {
   std::string file;

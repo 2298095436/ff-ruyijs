@@ -39,6 +39,7 @@
 !/tools/donor.py
 !/tools/generate.py
 !/tools/keypath.py
+!/tools/bytecode_probes.py
 !/tools/geometry_fonts.py
 !/tools/image_native.py
 !/tools/native.py

@@ -121,10 +121,14 @@ def resolve_shell(shell):
     """The shell executable: the argument, RUYIJS_SHELL, or the bundled runtime."""
     selected = shell or os.environ.get("RUYIJS_SHELL")
     path = Path(selected).resolve() if selected else get_runtime_path() / "dist" / shell_filename()
-    if (not selected and sys.platform.startswith("linux") and
-            os.environ.get("RUYIJS_KEYPATH_TRACE") == "1" and
-            os.environ.get("RUYIJS_KEYPATH_FILE") and os.environ.get("RUYIJS_KEYPATH_SCRIPTS")):
-        path = path.with_name("js-keypath")
+    if not selected and sys.platform.startswith("linux"):
+        # Only the bytecode shell supports both channels simultaneously.
+        for channel, executable in (("BYTECODE", "js-bytecode"), ("KEYPATH", "js-keypath")):
+            prefix = f"RUYIJS_{channel}_"
+            if (os.environ.get(prefix + "TRACE") == "1" and os.environ.get(prefix + "FILE")
+                    and os.environ.get(prefix + "SCRIPTS")):
+                path = path.with_name(executable)
+                break
     if not path.is_file():
         raise FileNotFoundError(f"ruyijs shell does not exist: {path}")
     return path

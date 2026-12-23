@@ -8,7 +8,7 @@
 
 namespace ruyijs::web_workers {
 inline constexpr char kTracedService = '\x0b', kTracedMessage = '\x0c', kTracedToken = '\x0d';
-inline constexpr size_t kLinkBytes = 8;
+inline constexpr size_t kLinkBytes = sizeof(keypath::Link);
 
 inline bool LinkFits(size_t size, size_t queued) noexcept {
   return size <= Pipe::kMaxFrame - kLinkBytes &&
@@ -26,7 +26,11 @@ inline bool AppendLink(std::string& frame, keypath::Link link) noexcept {
   if (!link || frame.size() > Pipe::kMaxFrame - kLinkBytes) return false;
   try {
     frame.reserve(frame.size() + kLinkBytes);
-    for (auto word : {link.trace, link.span})
+    for (auto word : {link.trace, link.span
+#ifdef RUYIJS_BYTECODE
+                      , link.source
+#endif
+                     })
       for (unsigned i = 0; i < 4; ++i) frame.push_back(char(word >> (8 * i)));
     return true;
   } catch (...) {
@@ -41,7 +45,11 @@ inline keypath::Link ReadLink(std::string_view frame) noexcept {
       value |= uint32_t(static_cast<unsigned char>(bytes[offset + i])) << (8 * i);
     return value;
   };
-  return {word(0), word(4)};
+  return {word(0), word(4)
+#ifdef RUYIJS_BYTECODE
+          , word(8)
+#endif
+         };
 }
 
 inline void TraceMessage(std::string& frame, size_t queued) noexcept {

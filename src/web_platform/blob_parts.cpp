@@ -5,6 +5,9 @@
 #include "web_platform/state.h"
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath.h"
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/recorder.h"
+#endif
 #endif
 #include "web_platform/text_codec.h"
 
@@ -235,6 +238,9 @@ JSObject* MakeBlob(State& state, const std::string& bytes, const std::string& ty
   // A plain Blob already reserves the two File-only slots. A URL may be
   // created later by a different script in the same realm.
   if (clasp == &kBlobClass) {
+#ifdef RUYIJS_BYTECODE
+    JS::SetReservedSlot(object, kBlobSlotCount, JS::Int32Value(int32_t(bytecode::Blob(bytes))));
+#endif
     if (auto link = keypath::Current()) {
       JS::SetReservedSlot(object, kFileSlotName, JS::Int32Value(int32_t(link.trace)));
       JS::SetReservedSlot(object, kFileSlotModified, JS::Int32Value(int32_t(link.span)));

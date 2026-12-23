@@ -216,6 +216,9 @@ with Context() as context:
 
 ### 错误与日志
 
+本分支的 Linux wheel 还提供[选择性字节码 Trace 与离线分析](docs/bytecode-trace.zh-CN.md)。
+它与[关键链路 JSONL](docs/keypath-trace.zh-CN.md) 可独立开启，也可同时录制。
+
 JavaScript 异常会作为带 name、message、stack 的 `JSError` 抛出。`console_log()` 与 `net_log()` 返回已捕获的 console 和网络记录。
 
 ```python

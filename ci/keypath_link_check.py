@@ -7,9 +7,9 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def objects(target):
+def objects(target, build="build/linux"):
     lines = subprocess.check_output(
-        ["ninja", "-C", "build/linux", "-t", "commands", target],
+        ["ninja", "-C", build, "-t", "commands", target],
         cwd=ROOT, timeout=30, text=True).splitlines()
     units = [arg for arg in shlex.split(lines[-1])
              if arg.startswith("CMakeFiles/") and arg.endswith(".o")]

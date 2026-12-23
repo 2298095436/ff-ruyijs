@@ -139,6 +139,7 @@ static JSObject* KeypathHandler(JSObject* task) {
 
 
 def callbacks_unit(root, directory):
+    directory.mkdir(exist_ok=True, parents=True)
     # Keep the stock task diagnostics' __FILE__ and __LINE__ unchanged.
     path = root / "src/execution_scheduling/callbacks.cpp"
     source = replace_once(path.read_text(), "void State::CheckpointJobs() {", """\
@@ -159,10 +160,12 @@ void State::CheckpointJobs() {
     write_if_changed(directory / "callbacks.cpp", source)
 
 
-def engine_units(donor, directory):
+def engine_units(donor, directory, *, extra=None, transform=instrument, preamble=""):
     wanted = {"builtin": {"Date.cpp", "Math.cpp", "JSON.cpp", "Promise.cpp", "Eval.cpp", "String.cpp"},
               "jit": {"CacheIR.cpp", "Ion.cpp", "TrialInlining.cpp"},
               "vm": {"JSFunction.cpp"}}
+    for group, names in (extra or {}).items():
+        wanted.setdefault(group, set()).update(names)
     pattern = re.compile(r'^#include "([^"]+\.cpp)"', re.M)
     result = []
     directory.mkdir(exist_ok=True, parents=True)
@@ -185,7 +188,7 @@ def engine_units(donor, directory):
                     continue
                 names.remove(path.name)
                 patched = directory / path.name
-                write_if_changed(patched, instrument(path.name, path.read_text()))
+                write_if_changed(patched, transform(path.name, path.read_text()))
                 generated[path] = patched
 
             def include(match):
@@ -196,7 +199,15 @@ def engine_units(donor, directory):
             unit = directory / unified.name
             # The donor builds with hidden visibility. Its exported forward
             # declarations must precede the standalone recorder header.
-            write_if_changed(unit, '#include "js/TypeDecls.h"\n#include "runtime/keypath.h"\n' + merged)
+            write_if_changed(unit, '#include "js/TypeDecls.h"\n#include "runtime/keypath.h"\n' + preamble + merged)
+            result.append((unit, flags))
+        for name in sorted(names.copy()):
+            if f"CPPSRCS += $(srcdir)/{name}\n" not in (obj / "backend.mk").read_text():
+                continue
+            names.remove(name)
+            path = donor.src / "js/src" / group / name
+            unit = directory / name
+            write_if_changed(unit, preamble + transform(name, path.read_text()))
             result.append((unit, flags))
         if names:
             raise ValueError(f"missing donor sources in {group}: {sorted(names)}")

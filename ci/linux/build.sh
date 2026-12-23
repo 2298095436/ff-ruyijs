@@ -6,6 +6,7 @@
 #   ci/linux/build.sh deps     apt packages, clang 21 (apt.llvm.org), cbindgen
 #   ci/linux/build.sh donor    SpiderMonkey standalone objdir   -> obj/js-linux
 #   ci/linux/build.sh shell    dist/js, dist/js-keypath, dist/libruyijs_client.so
+#   ci/linux/build.sh bytecode build/bytecode-linux/dist/js-bytecode (optional)
 #   ci/linux/build.sh necko    NSS/NSPR, libnecko_core, Neqo and the helper
 #                              (tools/build_necko_linux.py --http3; Python 3.14)
 #   ci/linux/build.sh wheel    the manylinux wheel                -> wheelhouse/
@@ -23,7 +24,7 @@
 #                              ci/dom_id_index_check.py, ci/dom_tag_ns_check.py,
 #                              and ci/dom_id_fastpath_check.py
 set -euo pipefail
-step="${1:?usage: build.sh deps|donor|shell|necko|wheel|test}"
+step="${1:?usage: build.sh deps|donor|shell|bytecode|necko|wheel|test}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 firefox="${FIREFOX_SOURCE:-$root/firefox}"
@@ -69,6 +70,9 @@ case "$step" in
     "$python" -B tools/build_linux.py --donor-obj "$donor" --jobs "$jobs"
     timeout -k 5s 80s "$python" -B ci/keypath_link_check.py
     ls -l dist/js dist/js-keypath dist/libruyijs_client.so ;;
+  bytecode)
+    "$python" -B tools/build_linux.py --donor-obj "$donor" --jobs "$jobs" --bytecode-only
+    timeout -k 5s 80s "$python" -B ci/bytecode_link_check.py ;;
   necko)
     "$python" -B tools/build_necko_linux.py --firefox-source "$firefox" --jobs "$jobs" --http3
     cat vendor/necko-derived/python/backend.json ;;
@@ -90,11 +94,19 @@ case "$step" in
     {
       (cd "$root" && sha256sum dist/js dist/js-keypath wheelhouse/*.whl)
       (cd "$runtime/.." && sha256sum _runtime/dist/js _runtime/dist/js-keypath)
+      if [[ -n "${RUYIJS_BUNDLE_BYTECODE:-}" ]]; then
+        (cd "$root" && sha256sum build/bytecode-linux/dist/js-bytecode)
+        (cd "$runtime/.." && sha256sum _runtime/dist/js-bytecode)
+      fi
     } > "$RUNNER_TEMP/runtime-sha256.txt"
     "${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.__version__, '$runtime')"
     "${clean[@]}" "$runtime/vendor/necko-derived/python/bin/python3" -c \
       "import sys, ssl, necko, ruyijs_necko; print('helper', sys.version.split()[0], ssl.OPENSSL_VERSION)"
     "${clean[@]}" "$venv/bin/python" "$root/ci/smoke_test.py"
+    if [[ -n "${RUYIJS_BUNDLE_BYTECODE:-}" ]]; then
+      timeout -k 5s 180s "${clean[@]}" "$venv/bin/python" -I -B "$root/ci/bytecode_check.py" \
+        2>&1 | tee "$RUNNER_TEMP/bytecode-check.log"
+    fi
     timeout -k 5s 120s "${clean[@]}" "$venv/bin/python" "$root/ci/keypath_check.py"
     timeout -k 5s 90s "${clean[@]}" "$venv/bin/python" "$root/ci/keypath_loopback.py" \
       --output "$RUNNER_TEMP/keypath-loopback"

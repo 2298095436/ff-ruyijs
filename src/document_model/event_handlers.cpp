@@ -183,7 +183,7 @@ bool WriteEventHandler(State& state, JS::HandleObject wrapper, const char* name,
 #ifdef RUYIJS_KEYPATH
   JSObject* callback = value.isObject() ? &value.toObject() : nullptr;
   keypath::Scope assign(keypath::CallbackParent(callback));
-  if (was && now && keypath::Enabled()) {
+  if (was && now && keypath::LinksEnabled()) {
     // The invoker was cached by Listen on first registration.
     JS::RootedObject invokers(cx, state.handlerInvokers);
     JS::RootedValue invoker(cx);

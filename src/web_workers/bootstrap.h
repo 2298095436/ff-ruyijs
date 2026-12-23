@@ -32,7 +32,7 @@ inline bool EncodeStartup(std::string_view url, std::string_view script, std::st
 }
 #ifdef RUYIJS_KEYPATH
 inline keypath::Link TakeWorkerParent(std::string_view& frame) {
-  if (frame.size() < 24 || frame.substr(0, 4) != std::string_view("RW5\0", 4)) return {};
+  if (frame.size() < 16 + kLinkBytes || frame.substr(0, 4) != std::string_view("RW5\0", 4)) return {};
   auto link = ReadLink(frame);
   frame.remove_suffix(kLinkBytes);
   return link;

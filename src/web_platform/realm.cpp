@@ -18,7 +18,11 @@ const JSClass kSearchParamsClass = {
     "URLSearchParams", JSCLASS_HAS_RESERVED_SLOTS(kParamsSlotCount)};
 // Blob and File are separate brands over one byte store; File's prototype
 // chains to Blob.prototype in the installer.
+#ifdef RUYIJS_BYTECODE
+const JSClass kBlobClass = {"Blob", JSCLASS_HAS_RESERVED_SLOTS(kBlobSlotCount + 1)};
+#else
 const JSClass kBlobClass = {"Blob", JSCLASS_HAS_RESERVED_SLOTS(kBlobSlotCount)};
+#endif
 const JSClass kFileClass = {"File", JSCLASS_HAS_RESERVED_SLOTS(kBlobSlotCount)};
 
 State::State(JSContext* context, JS::HandleObject page, PageHelpers& helpers)

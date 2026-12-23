@@ -3,6 +3,9 @@
 #include "runtime/transport_partition.h"
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath_sink.h"
+#ifdef RUYIJS_BYTECODE
+#include "bytecode/sink.h"
+#endif
 #endif
 
 #include <cerrno>
@@ -107,7 +110,18 @@ StartResult Process::Start(std::wstring_view executable, std::string initial, Wo
     if (int fd = keypath::WorkerDescriptor(); fd >= 0 &&
         posix_spawn_file_actions_adddup2(&actions, fd, keypath::kChildFd) == 0)
       firstClosed = keypath::kChildFd + 1;
-    bool armed = posix_spawn_file_actions_addclosefrom_np(&actions, firstClosed) == 0;
+    bool armed = true;
+#ifdef RUYIJS_BYTECODE
+    if (int fd = bytecode::Descriptor(); fd >= 0) {
+      // fd 3 belongs exclusively to JSONL. Do not inherit another host fd
+      // in this position when the bytecode stream is the only one enabled.
+      if (firstClosed == 3)
+        armed = posix_spawn_file_actions_addclose(&actions, 3) == 0;
+      armed = armed && posix_spawn_file_actions_adddup2(&actions, fd, 4) == 0;
+      firstClosed = 5;
+    }
+#endif
+    armed = armed && posix_spawn_file_actions_addclosefrom_np(&actions, firstClosed) == 0;
 #else
     bool armed = posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) == 0;
 #endif

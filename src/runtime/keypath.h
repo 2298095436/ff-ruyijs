@@ -17,7 +17,12 @@ namespace ruyijs::keypath {
 struct Link {
   uint32_t trace = 0;
   uint32_t span = 0;
+#ifdef RUYIJS_BYTECODE
+  uint32_t source = 0;
+  explicit operator bool() const noexcept { return trace || source; }
+#else
   explicit operator bool() const noexcept { return trace != 0; }
+#endif
 };
 
 class Process final {
@@ -37,6 +42,11 @@ class Session final {
 };
 
 bool Enabled() noexcept;
+#ifdef RUYIJS_BYTECODE
+bool LinksEnabled() noexcept;
+#else
+inline bool LinksEnabled() noexcept { return Enabled(); }
+#endif
 int WorkerDescriptor() noexcept;
 Link Current() noexcept;
 Link CallbackParent(JSObject* callback) noexcept;
@@ -44,7 +54,8 @@ Link Schedule(const char* kind, JSObject* callback = nullptr) noexcept;
 Link EnqueuePromise(Link registered, JSObject* handler) noexcept;
 Link Derive(uint32_t source, const char* kind) noexcept;
 void EvalLiteral() noexcept;
-Link Script(JSScript* script, std::string_view url, Link parent = {}) noexcept;
+Link Script(JSScript* script, std::string_view url, Link parent = {},
+            const char* kind = nullptr) noexcept;
 void RememberBlob(std::string_view url, Link parent) noexcept;
 void ForgetBlob(std::string_view url) noexcept;
 Link WorkerParent(std::string_view url) noexcept;
@@ -84,5 +95,8 @@ class Scope final {
  private:
   Link previous_;
   const void* previousActivation_;
+#ifdef RUYIJS_BYTECODE
+  uint32_t previousSource_;
+#endif
 };
 }  // namespace ruyijs::keypath

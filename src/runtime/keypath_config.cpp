@@ -20,7 +20,9 @@ bool Number(const char* name, uint32_t& value, uint32_t low, uint32_t high) {
   return result.ec == std::errc{} && result.ptr == end && value >= low && value <= high;
 }
 
-bool Parse(std::string_view text, Patterns& patterns) {
+}  // namespace
+
+bool ParsePatterns(std::string_view text, Patterns& patterns) {
   if (text.empty() || text.size() > 8192) return false;
   for (;;) {
     auto end = text.find_first_of(",\n");
@@ -32,6 +34,7 @@ bool Parse(std::string_view text, Patterns& patterns) {
   }
 }
 
+namespace {
 // Only '*' is special. '?' is the URL query delimiter. No recursive globbing
 // or script-controlled regular expressions on the execution thread.
 bool Glob(std::string_view pattern, std::string_view text) noexcept {
@@ -65,12 +68,12 @@ bool Match(const Patterns& patterns, std::string_view url) noexcept {
 bool Config::Read() {
   if (Env("RUYIJS_KEYPATH_TRACE") != "1") return false;
   auto path = Env("RUYIJS_KEYPATH_FILE");
-  if (path.empty() || path.size() > 4095 || !Parse(Env("RUYIJS_KEYPATH_SCRIPTS"), scripts))
+  if (path.empty() || path.size() > 4095 || !ParsePatterns(Env("RUYIJS_KEYPATH_SCRIPTS"), scripts))
     return false;
   auto filter = Env("RUYIJS_KEYPATH_REQUESTS");
-  if (!filter.empty() && !Parse(filter, requests)) return false;
+  if (!filter.empty() && !ParsePatterns(filter, requests)) return false;
   auto properties = Env("RUYIJS_KEYPATH_READS");
-  if (!properties.empty() && !Parse(properties, reads)) return false;
+  if (!properties.empty() && !ParsePatterns(properties, reads)) return false;
   file = path;
   std::string pid = std::to_string(getpid());
   for (auto pos = file.find("{pid}"); pos != file.npos; pos = file.find("{pid}", pos + pid.size()))
