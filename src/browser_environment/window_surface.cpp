@@ -225,7 +225,13 @@ bool Btoa(State& state, const JS::CallArgs& args, JS::MutableHandleValue result)
   for (size_t index = 0; index < length; ++index) {
     char16_t unit = 0;
     if (!JS_GetStringCharAt(cx, input, index, &unit)) return false;
-    if (unit > 0xff) return InvalidCharacter(state);
+    if (unit > 0xff) {
+#ifdef RUYIJS_KEYPATH
+      // JS_GetStringCharAt has already linearized the entire input.
+      trace.Capture(input);
+#endif
+      return InvalidCharacter(state);
+    }
     block = (block << 8) | unit;
     if (++pending == 3) {
       encoded.push_back(kBase64[(block >> 18) & 0x3f]);

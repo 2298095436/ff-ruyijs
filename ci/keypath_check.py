@@ -735,7 +735,43 @@ def check_payloads(directory):
     assert [r.get("payload") for r in events(path)] == [None, '"outer"', "last"]
 
 
+def check_encoder_errors(directory):
+    path = directory / "encoder-errors.jsonl"
+    with session(path, PAYLOADS=1) as ctx:
+        assert ctx.eval(r"""
+            let calls = 0;
+            const errors = [];
+            try {
+                btoa({toString() { ++calls; return 'a\u4e2d' + 'z'.repeat(4096) }});
+            } catch (e) { errors.push(e.name) }
+            try { encodeURIComponent('\ud800') } catch (e) { errors.push(e.name) }
+            try { btoa({toString() { ++calls; throw 42 }}) } catch (e) { errors.push(e) }
+            [calls, ...errors, btoa('ok')];
+        """, filename=TARGET) == [2, "InvalidCharacterError", "URIError", 42, "b2s="]
+    root, invalid, uri, failed, valid = events(path)
+    assert [(r["name"], r.get("length"), r.get("payload")) for r in (invalid, uri, failed, valid)] == [
+        ("btoa", 4098, "a\u4e2d" + "z" * 4096), ("encodeURIComponent", 1, "\ud800"),
+        ("btoa", None, None), ("btoa", 2, "ok")]
+    assert "length" not in failed and "payload" not in failed
+    assert all(r["parent_span_id"] == root["span_id"] for r in (invalid, uri, failed, valid))
+
+
 def check_large_payloads(directory):
+    path = directory / "stringify-encode.jsonl"
+    with session(path, PAYLOADS=1) as ctx:
+        size = ctx.eval(r"""
+            const text = JSON.stringify({body: 'A\u4e2d\ud83d\ude00\n"\0'.repeat(65536), end: 42});
+            new TextEncoder().encode(text).length;
+        """, filename=TARGET)
+    root, serialized, encoded = events(path, limit=8 * 1024 * 1024)
+    expected = json.dumps({"body": 'A\u4e2d\U0001f600\n"\0' * 65536, "end": 42},
+                          ensure_ascii=False, separators=(",", ":"))
+    assert size == len(expected.encode("utf-8"))
+    assert [serialized["name"], encoded["name"]] == ["JSON.stringify", "TextEncoder.encode"]
+    for row in (serialized, encoded):
+        assert row["parent_span_id"] == root["span_id"]
+        assert row["payload"] == expected and row["length"] == len(expected.encode("utf-16-le")) // 2
+
     path = directory / "long.jsonl"
     n = 9 * 1024 * 1024
     with session(path, PAYLOADS=1) as ctx:
@@ -829,7 +865,8 @@ def main():
                      check_observer_batches, check_handler_replacement,
                      check_listener_object, check_port_replacement, check_port_fifo, check_exported_callbacks,
                      check_worker_roundtrip, check_worker_replacement,
-                     check_payloads, check_large_payloads, check_limits, check_jit, check_engine):
+                     check_payloads, check_encoder_errors, check_large_payloads, check_limits,
+                     check_jit, check_engine):
             test(directory)
             print(test.__name__, "passed", flush=True)
 
