@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cached_property
 import json
 from pathlib import Path
 
-from ._native import FormatError, IncompleteTrace, Session, rows
+from ._native import FormatError, IncompleteTrace, Session
 
 __all__ = ["FormatError", "IncompleteTrace", "Index", "Script", "Source", "Trace"]
 
@@ -124,36 +125,55 @@ class Trace:
         self.options = {}
         self.seed = None
 
-    def _run(self, command, **kwargs):
+    def _begin(self):
         if self.status != "unread":
             raise RuntimeError("open a new Trace for each pass")
         self._session = Session()
         self.status = "reading"
+
+    def _run(self, command, **kwargs):
+        self._begin()
         try:
             data = self._session.run(command, self.path, bodies=True, **self._args, **kwargs)
         except (OSError, ValueError) as exc:
             self.status = str(exc)
             raise
-        info = json.loads(data if command == "summary" else self._session.query("summary"))
+        self._finish(data if command == "summary" else self._session.query("summary"))
+        return data
+
+    def _finish(self, summary):
+        info = json.loads(summary)
         self.stats = _integer_keys(info["stats"])
         self.events, self.blocks = info["events"], info["blocks"]
         self.options, self.seed = info["options"], info["seed"]
         self.status, self.window = info["status"], info["window"]
-        return data
 
     def summary(self):
         """Validate, count and load metadata without materializing events."""
         return json.loads(self._run("summary"))
 
     def __iter__(self):
-        for event in rows(lambda write: self._run("events", write=write)):
-            if event.get("binding") is not None:
-                event["binding"] = tuple(event["binding"])
-            yield event
+        self._begin()
+        try:
+            with closing(self._session.events(self.path, bodies=True, **self._args)) as batches:
+                for batch in batches:
+                    for line in batch.splitlines():
+                        event = json.loads(line)
+                        if event.get("binding") is not None:
+                            event["binding"] = tuple(event["binding"])
+                        yield event
+            self._finish(self._session.query("summary"))
+        except (OSError, ValueError) as exc:
+            self.status = str(exc)
+            raise
+        finally:
+            if self.status == "reading":
+                self.status = "cancelled"
+                del self._session
 
     @cached_property
     def _tables(self):
-        if self.status in ("unread", "reading"):
+        if self.status in ("unread", "reading", "cancelled"):
             raise RuntimeError("finish the Trace pass before reading metadata")
         return json.loads(self._session.query("tables"))
 
@@ -192,6 +212,6 @@ class Trace:
 
     def lineage(self, ident):
         """Walk from a source or task to its root, including cross-worker links."""
-        if self.status in ("unread", "reading"):
+        if self.status in ("unread", "reading", "cancelled"):
             raise RuntimeError("finish the Trace pass before reading metadata")
         yield from json.loads(self._session.query("lineage", ident))

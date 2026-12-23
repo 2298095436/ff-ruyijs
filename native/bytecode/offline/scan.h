@@ -2,19 +2,59 @@
 
 #include "decode.h"
 
+#include <coroutine>
+#include <exception>
+#include <utility>
+
 namespace ruyijs::bytecode::offline {
 
+// Python may stop consuming events at any time. Suspend only between complete
+// blocks, with no callback, producer thread or Python object on the native stack.
+// Other visitors run through to completion without suspending between blocks.
+class [[nodiscard]] Pass {
+ public:
+  struct promise_type {
+    std::exception_ptr error;
+    Pass get_return_object() {
+      return Pass(std::coroutine_handle<promise_type>::from_promise(*this));
+    }
+    std::suspend_always initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept { error = std::current_exception(); }
+  };
+
+ private:
+  std::coroutine_handle<promise_type> handle_;
+  explicit Pass(std::coroutine_handle<promise_type> handle) : handle_(handle) {}
+
+ public:
+  Pass(Pass&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+  ~Pass() { if (handle_) handle_.destroy(); }
+
+  void advance() {
+    if (!handle_.done()) handle_.resume();
+    if (handle_.promise().error) std::rethrow_exception(handle_.promise().error);
+  }
+  void finish() {
+    advance();
+    require(handle_.done(), "unexpected analysis suspension");
+  }
+};
+
 struct All {
+  static constexpr bool prefetch = true;
   void start(Trace&, Stream&) {}
   void block(Trace&, Stream&, uint64_t) {}
   void record(const Event&) {}
   void end(Trace&) {}
+  bool pause() const { return false; }
 };
 
 // Blocks never split a record. Keep only the active block resident, including
 // when scanning a much larger file than available RAM.
 template <class Visitor>
-void scan(File& file, Trace& t, Visitor& out, bool allowPartial = false) {
+Pass scan(File& file, Trace& t, Visitor& out, bool allowPartial = false) {
   FileId before = file.id();
   std::array<uint8_t, kBlockBytes> buffer;
   file.seek(0);
@@ -22,7 +62,9 @@ void scan(File& file, Trace& t, Visitor& out, bool allowPartial = false) {
   try {
     t.header = file.get<FileHeader>("missing header");
     validate(t.header);
-    ReadAhead ahead(file, before.bytes);
+    // A pull cursor can be suspended indefinitely or inherited across fork.
+    // Only use the helper for uninterrupted full scans.
+    ReadAhead ahead(file, Visitor::prefetch ? before.bytes : 0);
     for (;;) {
       auto offset = file.pos();
       ahead.advance(offset);
@@ -56,6 +98,7 @@ void scan(File& file, Trace& t, Visitor& out, bool allowPartial = false) {
         if (rec.kind == Kind::Leave) s.frames.pop_back();
       }
       ++t.blocks;
+      if (out.pause()) co_await std::suspend_always{};
     }
     t.status = "complete";
   } catch (const Incomplete& err) {

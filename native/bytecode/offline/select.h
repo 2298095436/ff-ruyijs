@@ -128,7 +128,7 @@ struct WindowReferences {
 // global, so reset the counter from the directory even after skipping
 // interleaved blocks. The visitor receives no warm-up events.
 template <class Visitor>
-void Index::read(File& file, Trace& t, const Window& w, Visitor& out) {
+Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
   auto& s = t.streams.at(w.stream);
   const BlockRow* begin = nullptr;
   for (auto& r : rows_) {
@@ -188,6 +188,7 @@ void Index::read(File& file, Trace& t, const Window& w, Visitor& out) {
       }
       if (rec.kind == Kind::Leave) s.frames.pop_back();
     }
+    if (out.pause()) co_await std::suspend_always{};
   }
   require(file.id() == h_.input, "recording changed during query");
   require(t.events, "no events in window");

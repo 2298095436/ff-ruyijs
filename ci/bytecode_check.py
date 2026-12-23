@@ -646,6 +646,48 @@ class BytecodeTests(unittest.TestCase):
             graph.taint(first.index, sources=[1])
         self.assertEqual(graph.taint()["sink"], list(graph.nodes)[-1])
 
+    def test_early_iterator_shutdown(self):
+        with self.record() as ctx:
+            ctx.eval("let n=0; for(let i=0;i<1500;i++) n+=i; n", filename=ROOT)
+        index = Index(self.path)
+        info = index.build()
+        path = self.directory / "cancel.rbw"
+        index.extract(path, first=1)
+        self.assertGreater(info["blocks"], 8)
+        views = [Trace(self.path), index.trace(first=1), Trace(path)]
+        cursors = [iter(t) for t in views]
+        for _ in range(3):
+            first = next(cursors[0])
+            self.assertEqual(next(cursors[1]), first)
+            self.assertEqual(next(cursors[2]), first)
+        for view, it in zip(views, cursors):
+            self.assertEqual(view.status, "reading")
+            it.close()
+            self.assertEqual(view.status, "cancelled")
+            with self.assertRaises(RuntimeError):
+                _ = view.scripts
+        # Exit with live iterators and no explicit close. A daemon producing
+        # ctypes callbacks could still be calling Python at interpreter exit.
+        program = """
+import sys
+import threading
+from ruyijs.bytecode import Index, Trace
+path, window = sys.argv[1:]
+before = threading.enumerate()
+live = [iter(t) for t in (Trace(path), Index(path).trace(first=1), Trace(window))]
+assert all(next(it)['index'] == 1 for it in live)
+assert threading.enumerate() == before
+"""
+        subprocess.run([sys.executable, "-B", "-c", program, self.path, path],
+                       timeout=15, check=True)
+        truncated = self.directory / "no-footer.rbc"
+        truncated.write_bytes(self.path.read_bytes()[:-16])
+        tail = iter(Trace(truncated))
+        self.assertEqual(next(tail)["index"], 1)
+        with self.assertRaisesRegex(IncompleteTrace, "missing footer"):
+            for _ in tail:
+                pass
+
     def test_budget_and_corrupt_files(self):
         with self.record(MAX_BYTES=40000) as ctx:
             self.assertEqual(ctx.eval("let x=0; for(let i=0;i<10000;i++) ++x; x", filename=ROOT), 10000)

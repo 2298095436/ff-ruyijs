@@ -117,13 +117,16 @@ def _native(command, path, args):
     session = Session()
     write = sys.stdout.buffer.write
     if command == "events":
-        session.run("events", path, write=write, **args)
+        for batch in session.events(path, **args):
+            write(batch)
     elif command in {"taint", "slice"}:
         sink, sources, fold = args.pop("sink"), args.pop("input"), args.pop("fold", False)
         session.run("graph", path, **args)
-        data = session.query(command, sink, sources, fold, write=write)
-        if data:
-            write(data + b"\n")
+        if command == "slice":
+            for batch in session.batches(command, sink, sources, fold):
+                write(batch)
+        else:
+            write(session.query(command, sink, sources) + b"\n")
     else:
         data = session.run(command, path, **args)
         if command in {"index", "extract"}:

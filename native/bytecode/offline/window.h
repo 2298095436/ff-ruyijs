@@ -34,7 +34,7 @@ inline uint64_t windowSum(const WindowHeader& h, Bytes state, Bytes defs) {
   return checksum(checksum(checksum(0, bytesOf(h).first(offsetof(WindowHeader, sum))), state), defs);
 }
 
-class Extract {
+class Extract : public All {
   Output output_;
   const Data& dictionary_;
   WindowHeader h_{};
@@ -111,7 +111,7 @@ class Extract {
 };
 
 template <class Visitor>
-void readWindow(File& file, Trace& t, Visitor& out) {
+Pass readWindow(File& file, Trace& t, Visitor& out) {
   auto before = file.id();
   auto h = file.get<WindowHeader>("incomplete window header");
   require(!std::memcmp(h.magic, WindowHeader{}.magic, 8) && h.version == 1 &&
@@ -160,6 +160,7 @@ void readWindow(File& file, Trace& t, Visitor& out) {
       if (e.record.kind == Kind::Leave) s.frames.pop_back();
     }
     cur.finish();
+    if (out.pause()) co_await std::suspend_always{};
   }
   require(prev == h.last && h.events == t.events && sum == h.bodySum && file.pos() == end,
           "corrupt window body");

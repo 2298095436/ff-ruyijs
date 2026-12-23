@@ -110,7 +110,7 @@ inline uint64_t tableSum(const IndexHeader& h, Bytes rows, Bytes states, Bytes d
                                     rows), states), defs);
 }
 
-class IndexWriter {
+class IndexWriter : public All {
   Output output_;
   std::vector<BlockRow> rows_;
   Data states_, defs_;
@@ -300,7 +300,7 @@ class Index {
   }
 
   template <class Visitor>
-  void read(File& file, Trace& t, const Window& w, Visitor& out);
+  Pass read(File& file, Trace& t, Window w, Visitor& out);
 };
 
 }  // namespace ruyijs::bytecode::offline

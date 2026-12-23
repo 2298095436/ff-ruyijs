@@ -6,8 +6,7 @@ import ctypes as c
 from functools import lru_cache
 import json
 import os
-from queue import Empty, Full, Queue
-from threading import Event, Lock, Thread
+from threading import Lock
 
 from ._build import library_path
 
@@ -20,17 +19,20 @@ class IncompleteTrace(FormatError):
     """The recording has a gap or an explicit stop marker."""
 
 
-_Write = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_size_t)
 _Ptr, _Str, _Size, _U32, _U64 = c.c_void_p, c.c_char_p, c.c_size_t, c.c_uint32, c.c_uint64
 
 
 @lru_cache(maxsize=1)
 def library():
     lib = c.CDLL(os.fspath(library_path()))
+    lib.rbc_abi.argtypes, lib.rbc_abi.restype = [], _U32
+    if lib.rbc_abi() != 3:
+        raise OSError("incompatible bytecode library")
     for name, result, args in (
-        ("abi", _U32, []), ("new", _Ptr, []), ("free", None, [_Ptr]),
-        ("run", c.c_int, [_Ptr, _Str, _Str, c.POINTER(_Str), _Write]),
-        ("query", c.c_int, [_Ptr, _Str, _U64, c.POINTER(_U64), _Size, c.c_int, _Write]),
+        ("new", _Ptr, []), ("free", None, [_Ptr]),
+        ("run", c.c_int, [_Ptr, _Str, _Str, c.POINTER(_Str)]),
+        ("events", c.c_int, [_Ptr, _Str, c.POINTER(_Str), c.POINTER(_Ptr)]),
+        ("query", c.c_int, [_Ptr, _Str, _U64, c.POINTER(_U64), _Size]),
         ("rows", c.c_int, [_Ptr, _Str, _U64, c.POINTER(_U64), _Size, c.c_int, c.POINTER(_Ptr)]),
         ("next", c.c_int, [_Ptr, _Ptr]), ("close", None, [_Ptr]),
         ("result", _Str, [_Ptr]),
@@ -38,8 +40,6 @@ def library():
     ):
         fn = getattr(lib, f"rbc_{name}")
         fn.argtypes, fn.restype = args, result
-    if lib.rbc_abi() != 2:
-        raise OSError("incompatible bytecode library")
     return lib
 
 
@@ -75,100 +75,58 @@ class Session:
             raise error(data.decode(errors="replace"))
         return data
 
-    def _call(self, fn, args, write):
-        errors = []
-
-        def receive(ptr, length):
-            try:
-                write(c.string_at(ptr, length))
-                return 0
-            except BaseException as exc:
-                errors.append(exc)
-                return 1
-
-        with self.lock:
-            code = fn(self.ptr, *args, _Write(receive) if write else _Write())
-            if errors:
-                raise errors[0]
-            return self._result(code)
-
-    def run(self, command, path, *, write=None, **kwargs):
+    def _options(self, kwargs):
         args = []
         for key, value in kwargs.items():
             if value is None or value is False:
                 continue
             for item in (value if isinstance(value, (tuple, list)) else [value]):
                 args.extend([key.encode(), _bytes(item)])
-        argv = (_Str * (len(args) + 1))(*args, None)
-        return self._call(self.lib.rbc_run, (command.encode(), _bytes(path), argv), write)
+        return (_Str * (len(args) + 1))(*args, None)
 
-    def _query_args(self, command, index, inputs, fold):
+    def run(self, command, path, **kwargs):
+        args = command.encode(), _bytes(path), self._options(kwargs)
+        with self.lock:
+            return self._result(self.lib.rbc_run(self.ptr, *args))
+
+    def _query_args(self, command, index, inputs):
         sink = 0 if index is None else _id(index)
         inputs = tuple(map(_id, inputs))
         ids = (_U64 * len(inputs))(*inputs)
-        return command.encode(), sink, ids, len(ids), fold
+        return command.encode(), sink, ids, len(ids)
 
-    def query(self, command, index=None, inputs=(), fold=False, *, write=None):
-        return self._call(self.lib.rbc_query, self._query_args(command, index, inputs, fold), write)
-
-    def rows(self, command, index=None, inputs=(), fold=False):
-        args = self._query_args(command, index, inputs, fold)
-        cursor = _Ptr()
+    def query(self, command, index=None, inputs=()):
+        args = self._query_args(command, index, inputs)
         with self.lock:
-            self._result(self.lib.rbc_rows(self.ptr, *args, c.byref(cursor)))
+            return self._result(self.lib.rbc_query(self.ptr, *args))
+
+    def _batches(self, create, *args):
+        cursor = _Ptr()
         try:
+            with self.lock:
+                self._result(create(self.ptr, *args, c.byref(cursor)))
             while True:
                 with self.lock:
                     batch = self._result(self.lib.rbc_next(self.ptr, cursor))
                 if not batch:
                     return
-                for line in batch.splitlines():
-                    yield json.loads(line)
+                yield batch
         finally:
             self.lib.rbc_close(cursor)
+
+    def events(self, path, **kwargs):
+        return self._batches(self.lib.rbc_events, _bytes(path), self._options(kwargs))
+
+    def batches(self, command, index=None, inputs=(), fold=False):
+        return self._batches(self.lib.rbc_rows, *self._query_args(command, index, inputs), fold)
+
+    def rows(self, command, index=None, inputs=(), fold=False):
+        for batch in self.batches(command, index, inputs, fold):
+            for line in batch.splitlines():
+                yield json.loads(line)
 
     def body(self, stream, ident):
         ptr, length = _Ptr(), _Size()
         with self.lock:
             self._result(self.lib.rbc_body(self.ptr, stream, ident, c.byref(ptr), c.byref(length)))
             return bytearray(c.string_at(ptr, length.value))
-
-
-def rows(call):
-    """Adapt native output batches to a Python iterator with backpressure."""
-    queue = Queue(maxsize=2)
-    stop = Event()
-    errors = []
-
-    def send(data):
-        while not stop.is_set():
-            try:
-                queue.put(data, timeout=0.1)
-                return
-            except Full:
-                pass
-        raise GeneratorExit
-
-    def produce():
-        try:
-            call(write=send)
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = Thread(target=produce, daemon=True)
-    thread.start()
-    try:
-        while True:
-            try:
-                batch = queue.get(timeout=0.01)
-            except Empty:
-                if not thread.is_alive() and queue.empty():
-                    break
-                continue
-            for line in batch.splitlines():
-                yield json.loads(line)
-        if errors:
-            raise errors[0]
-    finally:
-        stop.set()
-        thread.join()

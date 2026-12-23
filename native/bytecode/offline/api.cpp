@@ -5,38 +5,29 @@
 
 namespace ruyijs::bytecode::offline {
 
-using Write = int (*)(const char*, size_t);
-struct Batch {
-  Write write;
-  Json json;
-
-  void flush() {
-    if (json.data.empty()) return;
-    require(write && write(json.data.data(), json.data.size()) == 0, "output cancelled");
-    json.data.clear();
-  }
-  void check() {
-    if (json.data.size() >= 128 * 1024) flush();
-  }
+struct Batches {
+  static constexpr size_t bytes = 128 * 1024;
+  virtual void next(Json& j) = 0;
+  virtual ~Batches() = default;
 };
 
 struct Events : All {
+  static constexpr bool prefetch = false;
   Trace& trace;
-  Batch batch;
+  Json json;
   uint64_t limit = UINT64_MAX;
   uint32_t stream = 0;
   std::unordered_set<string> names, types;
 
-  Events(Trace& t, Write write) : trace(t), batch{write, {}} {}
+  explicit Events(Trace& t) : trace(t) {}
   void record(const Event& e) {
     if (!limit || !e.record.event() || (stream && e.stream->id != stream)) return;
     if (!types.empty() && !types.contains(kinds[unsigned(e.record.kind)])) return;
     if (!names.empty() && (e.record.kind != Kind::Op || !names.contains(e.opcode->name))) return;
-    eventJson(batch.json, trace, e);
-    batch.check();
+    eventJson(json, trace, e);
     --limit;
   }
-  void end(Trace&) { batch.flush(); }
+  bool pause() const { return json.data.size() >= Batches::bytes; }
 };
 
 template <typename T>
@@ -55,8 +46,9 @@ struct Request {
   uint64_t minHits = 3, maxNodes = 1000000;
   Events events;
 
-  Request(Trace& trace, const char* file, const char* const* args, Write write)
-      : path(file), events(trace, write) {
+  Request(Trace& trace, const char* file, const char* const* args)
+      : path(file), events(trace) {
+    require(trace.status == "unread", "open a new Trace for each pass");
     for (; *args; args += 2) {
       require(args[1], "missing option value");
       string_view key = args[0], v = args[1];
@@ -88,12 +80,74 @@ struct Request {
     }
     trace.bodies = bodies;
     events.stream = q.stream;
+    require(!q.occurrence || q.call(), "choose a call with --occurrence");
+  }
+};
+
+struct Input {
+  Trace& trace;
+  File file;
+  bool window, partial;
+  std::unique_ptr<Index> index;
+  Window range;
+
+  Input(Trace& t, const Request& r, string_view command)
+      : trace(t), file(r.path), window(isWindow(file)), partial(r.partial) {
+    bool select = r.q.call() || r.q.range();
+    require(!window || (r.index.empty() && !select), "window already extracted");
+    require(!partial || (r.index.empty() && !select && !window),
+            "partial mode requires an original recording");
+    if (!r.index.empty()) index = std::make_unique<Index>(file, trace, r.index);
+    if (command == "windows" || command == "extract" || command == "index") return;
+    require(!select || index, "window selection requires an index");
+    require(index || !r.q.stream || command == "events",
+            "stream selection for this command requires an index");
+    if (index && (select || r.q.stream)) {
+      range = index->resolve(trace, r.q);
+      index->discardCachedData();
+    } else if (index && (command == "events" || command == "graph")) {
+      // An unbounded pass needs the original order. Reject oversized graphs
+      // from cached counts before allocating nodes.
+      if (command == "graph") {
+        index->metrics(trace);
+        auto ops = trace.counts[unsigned(Kind::Op)], native = trace.counts[unsigned(Kind::Native)];
+        require(ops <= r.maxNodes && native <= r.maxNodes - ops,
+                "IR exceeds max_nodes, choose a window or raise max_nodes");
+      }
+      index.reset();
+      trace = Trace{};
+      trace.bodies = r.bodies;
+    }
+  }
+
+  template <class Visitor>
+  Pass visit(Visitor& visitor) {
+    if (window) return readWindow(file, trace, visitor);
+    if (range.stream) return index->read(file, trace, range, visitor);
+    return scan(file, trace, visitor, partial);
+  }
+};
+
+// Destruction order matters. The suspended pass borrows the file, index and
+// visitor, all of which must remain alive until the pass has been destroyed.
+struct EventRows : Batches {
+  Input input;
+  Events events;
+  Pass pass;
+
+  EventRows(Trace& t, Request& r)
+      : input(t, r, "events"), events(std::move(r.events)), pass(input.visit(events)) {
+    t.status = "reading";
+  }
+  void next(Json& j) override {
+    pass.advance();
+    j.data.swap(events.json.data);
   }
 };
 
 // A separate cursor per iterator lets Python look up individual nodes or
 // run a second traversal without holding a lock across a yielded row.
-struct Rows {
+struct Rows : Batches {
   const Graph& graph;
   Walk walk;
   bool all, ids;
@@ -105,14 +159,13 @@ struct Rows {
     if (!all) walk = g.walk(sink, inputs, fold);
   }
 
-  bool next(Json& j) {
-    for (; pos <= graph.size() && j.data.size() < 128 * 1024; ++pos) {
+  void next(Json& j) override {
+    for (; pos <= graph.size() && j.data.size() < bytes; ++pos) {
       if (!all && !(walk.flags[pos] & Walk::Seen)) continue;
       if (ids) j.num(graph.node(pos).index);
       else j.raw(graph.ir(pos, all ? nullptr : &walk));
       j.raw("\n");
     }
-    return !j.data.empty();
   }
 };
 
@@ -144,33 +197,25 @@ struct Session {
   }
 
   void run(string_view command, Request& r) {
-    require(trace.status == "unread", "open a new Trace for each pass");
-    File file(r.path);
-    bool window = isWindow(file);
-    bool select = r.q.call() || r.q.range();
+    Input input(trace, r, command);
+    auto& index = input.index;
     if (command == "index") {
-      require(!window, "index requires a recording, not an extracted window");
-      IndexWriter writer(file, r.output);
-      scan(file, trace, writer);
+      require(!input.window, "index requires an original recording");
+      IndexWriter writer(input.file, r.output);
+      input.visit(writer).finish();
       result = summary(trace);
       return;
     }
-    require(!r.q.occurrence || r.q.call(), "choose a call with --occurrence");
-    require(!window || (r.index.empty() && !select), "window already extracted");
-    require(!r.partial || (r.index.empty() && !select && !window),
-            "partial mode requires an original recording");
-    std::unique_ptr<Index> index;
-    if (!r.index.empty()) index = std::make_unique<Index>(file, trace, r.index);
     if (command == "windows") {
       require(bool(index), "windows requires an index");
       result = windows(trace, index->find(trace, r.q, false));
       return;
     }
     if (command == "extract") {
-      require(index && select, "choose a call, task or range from an index");
+      require(index && (r.q.call() || r.q.range()), "choose a call, task or range from an index");
       auto w = index->resolve(trace, r.q);
       Extract extract(r.output, index->defs);
-      index->read(file, trace, w, extract);
+      index->read(input.file, trace, w, extract).finish();
       auto& h = extract.header();
       Json j;
       j.raw("{\"stream\":").num(h.stream).raw(",\"first\":").num(h.first)
@@ -179,52 +224,24 @@ struct Session {
       result = std::move(j.data);
       return;
     }
-    require(!select || index, "window selection requires an index");
-    require(index || !r.q.stream || command == "events",
-            "stream selection for this command requires an index");
-    bool indexedRange = index && (select || r.q.stream);
-    if (index && !indexedRange && (command == "events" || command == "graph")) {
-      // An unbounded event pass still needs the original record order. Use
-      // the cached counts to reject oversized graphs before allocating them.
-      if (command == "graph") {
-        index->metrics(trace);
-        auto ops = trace.counts[unsigned(Kind::Op)], native = trace.counts[unsigned(Kind::Native)];
-        require(ops <= r.maxNodes && native <= r.maxNodes - ops,
-                "IR exceeds max_nodes, choose a window or raise max_nodes");
-      }
-      index.reset();
-      trace = Trace{};
-      trace.bodies = r.bodies;
-    }
-    auto visit = [&](auto& visitor) {
-      if (window) readWindow(file, trace, visitor);
-      else if (indexedRange) {
-        auto range = index->resolve(trace, r.q);
-        index->discardCachedData();
-        index->read(file, trace, range, visitor);
-      } else scan(file, trace, visitor, r.partial);
-    };
     if (command == "hotspots") {
       Hotspots hot;
-      if (index && !indexedRange) index->metrics(trace, &hot);
-      else visit(hot);
+      if (index && !input.range.stream) index->metrics(trace, &hot);
+      else input.visit(hot).finish();
       result = hot.result(r.minHits, r.events.limit);
     } else if (command == "summary") {
       All all;
-      if (index && !indexedRange) index->metrics(trace);
-      else visit(all);
+      if (index && !input.range.stream) index->metrics(trace);
+      else input.visit(all).finish();
       result = summary(trace);
-    } else if (command == "events") {
-      visit(r.events);
     } else if (command == "graph") {
       graph = std::make_unique<Graph>(trace, r.maxNodes);
-      visit(*graph);
+      input.visit(*graph).finish();
       result = std::to_string(graph->size());
     } else throw Error("unknown command");
   }
 
-  void query(string_view cmd, uint64_t id, std::span<const uint64_t> inputs,
-             bool fold, Write write) {
+  void query(string_view cmd, uint64_t id, std::span<const uint64_t> inputs) {
     if (cmd == "summary") { result = summary(trace); return; }
     if (cmd == "tables") { result = tables(trace); return; }
     if (cmd == "lineage") { result = lineage(trace, id); return; }
@@ -251,9 +268,7 @@ struct Session {
       result = g.taint(g.walk(id, inputs, false));
       return;
     }
-    Rows rows(g, cmd, id, inputs, fold);
-    Batch batch{write, {}};
-    while (rows.next(batch.json)) batch.flush();
+    throw Error("unknown query");
   }
 };
 
@@ -265,7 +280,7 @@ using namespace ruyijs::bytecode::offline;
 // Calls on separate handles are independent. No exception crosses the ABI.
 #define RBC_API extern "C" __attribute__((visibility("default")))
 
-RBC_API uint32_t rbc_abi() { return 2; }
+RBC_API uint32_t rbc_abi() { return 3; }
 
 RBC_API Session* rbc_new() noexcept {
   try { return new Session; }
@@ -274,28 +289,33 @@ RBC_API Session* rbc_new() noexcept {
 
 RBC_API void rbc_free(Session* session) { delete session; }
 
-RBC_API int rbc_run(Session* s, const char* cmd, const char* path, const char* const* args,
-                    Write write) {
+RBC_API int rbc_run(Session* s, const char* cmd, const char* path, const char* const* args) {
   return s->guard([&] {
-    Request r(s->trace, path, args, write);
+    Request r(s->trace, path, args);
     s->run(cmd, r);
   });
 }
 
-RBC_API int rbc_query(Session* s, const char* cmd, uint64_t id, const uint64_t* inputs,
-                      size_t n, int fold, Write write) {
-  return s->guard([&] { s->query(cmd, id, {inputs, n}, fold, write); });
+RBC_API int rbc_events(Session* s, const char* path, const char* const* args, Batches** rows) {
+  return s->guard([&] {
+    Request r(s->trace, path, args);
+    *rows = new EventRows(s->trace, r);
+  });
+}
+
+RBC_API int rbc_query(Session* s, const char* cmd, uint64_t id, const uint64_t* inputs, size_t n) {
+  return s->guard([&] { s->query(cmd, id, {inputs, n}); });
 }
 
 RBC_API int rbc_rows(Session* s, const char* cmd, uint64_t id, const uint64_t* inputs,
-                     size_t n, int fold, Rows** rows) {
+                     size_t n, int fold, Batches** rows) {
   return s->guard([&] {
     require(bool(s->graph), "no graph");
     *rows = new Rows(*s->graph, cmd, id, {inputs, n}, fold);
   });
 }
 
-RBC_API int rbc_next(Session* s, Rows* rows) {
+RBC_API int rbc_next(Session* s, Batches* rows) {
   return s->guard([&] {
     Json j;
     rows->next(j);
@@ -303,7 +323,7 @@ RBC_API int rbc_next(Session* s, Rows* rows) {
   });
 }
 
-RBC_API void rbc_close(Rows* rows) { delete rows; }
+RBC_API void rbc_close(Batches* rows) { delete rows; }
 
 RBC_API const char* rbc_result(Session* s) {
   return s->error.empty() ? s->result.c_str() : s->error.c_str();

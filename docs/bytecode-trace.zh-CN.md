@@ -139,6 +139,8 @@ for row in graph.slice(fold=True):
 
 图保留在 C++。Python 的 `graph.nodes` 是只读映射，按需转换节点。
 大窗口使用 `slice()` 迭代或将 CLI 输出重定向到文件。`list(Trace(...))` 仍会在 Python 中保留每一行。
+事件迭代器按需从 C++ 拉取整批记录。持有迭代器并提前停止时，可用 `it.close()` 立即释放文件和索引。
+提前关闭的 `Trace` 状态为 `cancelled`，无法读取完整元数据。需要全量校验时请重新调用 `Trace(path).summary()`。
 
 ### 索引和导出格式
 
