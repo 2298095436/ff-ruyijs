@@ -81,7 +81,7 @@ string(CONCAT keypath_owners
   "execution_scheduling/|web_workers/|web_observers/|"
   "resource_network/(model_async_http[^/]*|async_http|necko_http)[.]cpp|"
   "runtime/(runtime|worker_mode|api_monitor|evaluation|page_load|module_session)[.]cpp|"
-  "interaction/|browser_environment/window_handlers[.]cpp|"
+  "interaction/|browser_environment/window_(handlers|surface)[.]cpp|"
   "document_model/event_handlers[.]cpp|web_messaging/|web_crypto/random[.]cpp|"
   "web_platform/(text_encoder|text_decoder|object_url|blob_parts)[.]cpp")
 set(keypath_sources ${RUYIJS_SOURCES})

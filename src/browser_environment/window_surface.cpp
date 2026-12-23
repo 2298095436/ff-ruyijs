@@ -1,6 +1,9 @@
 // Window facade scalars. Content viewport dimensions read the original
 // environment owner, whose child-context port measures the frame content box.
 #include "runtime/web_kit.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "browser_environment/state.h"
 #include "browser_environment/window_members.h"
 #include "browser_environment/browser_chrome.h"
@@ -208,6 +211,9 @@ bool InvalidCharacter(State& state) {
   return ThrowDOM(state, "InvalidCharacterError", "The string to be decoded is not correctly encoded");
 }
 bool Btoa(State& state, const JS::CallArgs& args, JS::MutableHandleValue result) {
+#ifdef RUYIJS_KEYPATH
+  keypath::StringBoundary trace("encode", "btoa");
+#endif
   JSContext* cx = state.cx;
   JS::RootedString input(cx, JS::ToString(cx, args.get(0)));
   if (!input) return false;
@@ -243,6 +249,9 @@ bool Btoa(State& state, const JS::CallArgs& args, JS::MutableHandleValue result)
     encoded.push_back(kBase64[(block >> 6) & 0x3f]);
     encoded.push_back('=');
   }
+#ifdef RUYIJS_KEYPATH
+  trace.Capture(input);
+#endif
   JS::RootedString text(cx, JS_NewStringCopyN(cx, encoded.data(), encoded.size()));
   if (!text) return false;
   result.setString(text);

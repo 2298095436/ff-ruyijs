@@ -78,6 +78,10 @@ bool Config::Read() {
   auto ion = Env("RUYIJS_KEYPATH_NO_ION");
   if (!ion.empty() && ion != "0" && ion != "1") return false;
   noIon = ion == "1";
+  auto capture = Env("RUYIJS_KEYPATH_PAYLOADS");
+  if (!capture.empty() && capture != "0" && capture != "1") return false;
+  payloads = capture == "1";
+  if (payloads) maxBytes = 256 * 1024 * 1024;
   return Number("RUYIJS_KEYPATH_MAX_EVENTS", maxEvents, 1, 10000000) &&
          Number("RUYIJS_KEYPATH_MAX_BYTES", maxBytes, 64, 1024 * 1024 * 1024) &&
          Number("RUYIJS_KEYPATH_START_MS", startMs, 0, UINT32_MAX) &&

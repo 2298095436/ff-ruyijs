@@ -49,7 +49,7 @@ bool TextEncoderConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 bool Encode(JSContext* cx, unsigned argc, JS::Value* vp) {
 #ifdef RUYIJS_KEYPATH
-  keypath::Boundary("encode", "TextEncoder.encode");
+  keypath::StringBoundary trace("encode", "TextEncoder.encode");
 #endif
   auto args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject self(cx);
@@ -58,6 +58,9 @@ bool Encode(JSContext* cx, unsigned argc, JS::Value* vp) {
     return false;
   std::u16string units;
   if (!args.get(0).isUndefined() && !Units(cx, args.get(0), &units)) return false;
+#ifdef RUYIJS_KEYPATH
+  trace.Capture(units);
+#endif
   std::string bytes;
   if (!AppendUtf8(units, &bytes))
     return WebKit::FailKind(cx, "TextEncoder.encode exceeds the 8 MiB text limit",
@@ -80,7 +83,7 @@ bool Encode(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 bool EncodeInto(JSContext* cx, unsigned argc, JS::Value* vp) {
 #ifdef RUYIJS_KEYPATH
-  keypath::Boundary("encode", "TextEncoder.encodeInto");
+  keypath::StringBoundary trace("encode", "TextEncoder.encodeInto");
 #endif
   auto args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject self(cx);
@@ -91,6 +94,9 @@ bool EncodeInto(JSContext* cx, unsigned argc, JS::Value* vp) {
     return WebKit::Fail(cx, "TextEncoder.encodeInto requires 2 arguments");
   std::u16string units;
   if (!Units(cx, args.get(0), &units)) return false;
+#ifdef RUYIJS_KEYPATH
+  trace.Capture(units);
+#endif
   if (!args.get(1).isObject() || !JS_IsUint8Array(&args.get(1).toObject()))
     return WebKit::Fail(cx, "TextEncoder.encodeInto requires a Uint8Array destination");
   JS::RootedObject view(cx, &args.get(1).toObject());

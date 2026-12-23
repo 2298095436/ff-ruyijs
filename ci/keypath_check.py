@@ -111,6 +111,7 @@ def check_disabled(directory):
         ("no-scripts", {"SCRIPTS": None}),
         ("future", {"START_MS": 600000}),
         ("invalid", {"MAX_EVENTS": -1}),
+        ("invalid-payloads", {"PAYLOADS": "true"}),
     ]:
         path = directory / case
         with session(path, **opts) as ctx:
@@ -619,14 +620,18 @@ def check_exported_callbacks(directory):
 
 def check_worker_roundtrip(directory):
     path = directory / "roundtrip.jsonl"
-    with session(path, MAX_EVENTS=80) as ctx:
+    with session(path, MAX_EVENTS=80, PAYLOADS=1) as ctx:
         ctx.configure_clock("logical", epoch_ms=1700000000000)
         ctx.put_resource(TARGET, """
             window.answer = 0;
             const worker = new Worker(URL.createObjectURL(new Blob([
               'onmessage = e => Promise.resolve(e.data).then(n => postMessage(JSON.stringify(n + 1)))'
             ])));
-            worker.onmessage = e => { window.answer = JSON.parse(e.data); worker.terminate() };
+            worker.onmessage = e => {
+                window.answer = JSON.parse(e.data);
+                new TextEncoder().encode(e.data);
+                worker.terminate();
+            };
             worker.postMessage(41);
         """)
         ctx.load_page(ORIGIN, '<script src="/target.js"></script>')
@@ -643,6 +648,11 @@ def check_worker_roundtrip(directory):
     assert received[-1]["pid"] == rows[0]["pid"]
     assert all(r["name"] not in ("timeout", "WorkerGlobalScope.isSecureContext") for r in rows)
     assert {"JSON.stringify", "JSON.parse"} <= {r["name"] for r in rows}
+    worker, main = [r for r in rows if "payload" in r]
+    assert worker["name"] == "JSON.stringify" and worker["pid"] != rows[0]["pid"]
+    assert main["name"] == "TextEncoder.encode" and main["pid"] == rows[0]["pid"]
+    assert worker["payload"] == main["payload"] == "42"
+    assert worker["length"] == main["length"] == 2
 
 
 def check_worker_replacement(directory):
@@ -666,6 +676,87 @@ def check_worker_replacement(directory):
     rows = events(path)
     assert any(r["name"] == "JSON.stringify" and r["pid"] != rows[0]["pid"] for r in rows)
     assert not any(r["name"] in ("Navigator.vendor", "JSON.parse") for r in rows)
+
+
+def check_payloads(directory):
+    for flag in (None, 0):
+        path = directory / f"metadata-{flag}.jsonl"
+        with session(path, PAYLOADS=flag) as ctx:
+            ctx.eval("new TextEncoder().encode(JSON.stringify('metadata-only')); 1", filename=TARGET)
+        assert "metadata-only" not in path.read_text()
+        rows = events(path)
+        assert [r["name"] for r in rows] == ["root", "JSON.stringify", "TextEncoder.encode"]
+        assert all("payload" not in r and "length" not in r for r in rows)
+
+    path = directory / "payloads.jsonl"
+    with session(path, PAYLOADS=1) as ctx:
+        ctx.eval("encodeURI(JSON.stringify('unselected'))", filename=NOISE)
+        result = ctx.eval(r"""
+            const enc = new TextEncoder();
+            let calls = 0;
+            const text = JSON.stringify({get x() { ++calls; return 'A"\n\\\0\u4e2d\ud83d\ude00' },
+                                         y: 42}, ['x'], 2);
+            enc.encode({toString() { ++calls; return text }});
+            enc.encodeInto('a\0\n"\\\ud800z', new Uint8Array(1));
+            enc.encode();
+            encodeURI({toString() { ++calls; return 'x y/\u4e2d' }});
+            encodeURIComponent('abc?x=1');
+            btoa('\u00ff\0');
+            JSON.parse(text);
+            [text, calls];
+        """, filename=TARGET)
+        text, calls = result
+        assert calls == 3 and json.loads(text) == {"x": 'A"\n\\\0\u4e2d\U0001f600'}
+        assert ctx.eval("""
+            let caught = 0;
+            try { JSON.stringify(1n) } catch(e) { caught += e.name === 'TypeError' }
+            try { enc.encode({toString() { throw 42 }}) } catch(e) { caught += e === 42 }
+            JSON.stringify(undefined) === undefined && caught === 2;
+        """, filename=TARGET)
+    rows = events(path)
+    assert "unselected" not in path.read_text()
+    captured = [r for r in rows if "payload" in r]
+    assert [(r["name"], r["payload"]) for r in captured] == [
+        ("JSON.stringify", text), ("TextEncoder.encode", text),
+        ("TextEncoder.encodeInto", 'a\0\n"\\\ud800z'), ("TextEncoder.encode", ""),
+        ("encodeURI", "x y/\u4e2d"), ("encodeURIComponent", "abc?x=1"), ("btoa", "\u00ff\0")]
+    for row in captured:
+        assert row["length"] == len(row["payload"].encode("utf-16-le", "surrogatepass")) // 2
+        assert row["parent_span_id"] == 1
+    assert [r["name"] for r in rows if "payload" not in r] == [
+        "root", "JSON.parse", "root", "JSON.stringify", "TextEncoder.encode", "JSON.stringify"]
+
+    path = directory / "payload-sampling.jsonl"
+    with session(path, PAYLOADS=1, BOUNDARY_EVERY=2) as ctx:
+        assert ctx.eval("""
+            JSON.stringify({toJSON() { JSON.stringify('inner'); return 'outer' }});
+            encodeURI('last');
+        """, filename=TARGET) == "last"
+    assert [r.get("payload") for r in events(path)] == [None, '"outer"', "last"]
+
+
+def check_large_payloads(directory):
+    path = directory / "long.jsonl"
+    n = 9 * 1024 * 1024
+    with session(path, PAYLOADS=1) as ctx:
+        assert ctx.eval(f"JSON.stringify('x'.repeat({n})).length", filename=TARGET) == n + 2
+        ctx.eval("encodeURI('after')", filename=TARGET)
+    root, large, other, after = events(path, limit=n + 4096)
+    assert large["length"] == n + 2 and large["payload"] == '"' + "x" * n + '"'
+    assert large["parent_span_id"] == root["span_id"]
+    assert after["parent_span_id"] == other["span_id"] and after["payload"] == "after"
+    for size, count in [(512, 100), (1024, 10000)]:
+        path = directory / f"payload-cap-{size}.jsonl"
+        with session(path, PAYLOADS=1, MAX_BYTES=size) as ctx:
+            assert ctx.eval(f"new TextEncoder().encode('\\0'.repeat({count})).length",
+                            filename=TARGET) == count
+        assert [r["name"] for r in events(path, limit=size, reason="bytes")] == ["root"]
+    path = directory / "payload-event-cap.jsonl"
+    with session(path, PAYLOADS=1, MAX_EVENTS=3) as ctx:
+        assert ctx.eval("encodeURI('ok'); JSON.stringify('x'.repeat(50000)).length",
+                        filename=TARGET) == 50002
+    rows = events(path, max_count=3, reason="events")
+    assert [r.get("payload") for r in rows] == [None, "ok"]
 
 
 def check_limits(directory):
@@ -738,7 +829,7 @@ def main():
                      check_observer_batches, check_handler_replacement,
                      check_listener_object, check_port_replacement, check_port_fifo, check_exported_callbacks,
                      check_worker_roundtrip, check_worker_replacement,
-                     check_limits, check_jit, check_engine):
+                     check_payloads, check_large_payloads, check_limits, check_jit, check_engine):
             test(directory)
             print(test.__name__, "passed", flush=True)
 

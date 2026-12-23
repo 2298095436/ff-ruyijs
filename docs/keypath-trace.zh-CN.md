@@ -35,18 +35,63 @@ unset RUYIJS_KEYPATH_TRACE RUYIJS_KEYPATH_FILE RUYIJS_KEYPATH_SCRIPTS
 | `SCRIPTS` | 无 | 必填，完整脚本 URL 或宿主提供的文件名模式 |
 | `REQUESTS` | 全部关联请求 | 仅过滤发送事件，匹配发送前的完整 URL |
 | `READS` | 全部已接入的属性 | 按 `接口.属性` 过滤，如 `Navigator.*,Document.title` |
+| `PAYLOADS` | 关 | 仅 `1` 记录命中脚本的序列化结果和编码输入，`0` 只记录元数据 |
 | `START_MS` | 0 | 从记录器启动算起，按单调时钟延迟开启 |
 | `DURATION_MS` | 0 | 开启时长，0 表示不限。结束点不包含在窗口内 |
 | `SAMPLE_EVERY` | 1 | 在命中的根脚本里从第一个起每 N 个记录一条链 |
 | `BOUNDARY_EVERY` | 1 | 每个 JS 会话从第一条起每 N 次记录一次读取、编码、序列化、时间或随机数边界。保留来源、异步和发送事件 |
 | `NO_ION` | 关 | 仅 `1` 阻止已染色脚本进入 Ion 优化编译和试探性内联。保留 Baseline 和其他脚本的 JIT |
 | `MAX_EVENTS` | 50000 | 1 到 10000000，包含截断标记 |
-| `MAX_BYTES` | 8388608 | 64 到 1073741824，包含换行和截断标记 |
+| `MAX_BYTES` | 元数据 8388608，正文 268435456 | 64 到 1073741824，包含转义后的正文、换行和截断标记 |
 
 模式按逗号或换行分隔，区分大小写，匹配整个字符串。仅 `*` 为通配符，`?` 是查询分隔符。
 每项最长 1024 字节，每组选项至多 32 项且合计至多 8192 字节。超过 8192 字节的 URL 不参与模式匹配。
 时间参数是 32 位无符号毫秒数，两种采样间隔范围为 1 到 10000000。
 只有窗口内执行的根脚本才会建立来源关联。
+
+## 记录字符串正文
+
+在原来三个变量的基础上，创建 `Context` 或 `Engine` 前加上
+`RUYIJS_KEYPATH_PAYLOADS=1`。默认关闭。**正文按原值记录，可能含个人信息、凭据或业务数据**。
+仅在有权调试的脚本和数据上开启，使用私有目录并及时清理日志。`REQUESTS` 和 `READS`
+只过滤各自的事件，无法过滤正文中的字段。以前的日志无法补出正文。
+
+以下示例只执行本地测试代码，子进程结束后配置自动失效。
+
+```sh
+out=$(mktemp -d)
+RUYIJS_KEYPATH_TRACE=1 RUYIJS_KEYPATH_PAYLOADS=1 \
+RUYIJS_KEYPATH_FILE="$out/trace.jsonl" RUYIJS_KEYPATH_SCRIPTS='demo.js' \
+python - <<'PY'
+import json
+import os
+from ruyijs import Context
+
+with Context(timeout=10) as ctx:
+    ctx.eval("new TextEncoder().encode(JSON.stringify({text:'你好'})).length", filename="demo.js")
+with open(os.environ["RUYIJS_KEYPATH_FILE"], encoding="utf-8") as trace:
+    for line in trace:
+        row = json.loads(line)
+        if "payload" in row:
+            print(row["span_id"], row["name"], row["length"], repr(row["payload"]))
+PY
+```
+
+| 事件 | 同一行的 `payload` |
+| --- | --- |
+| `serialize / JSON.stringify` | 实际返回的 JSON 文本，保留替换器和缩进的效果 |
+| `encode / TextEncoder.encode`、`TextEncoder.encodeInto` | 转换后的完整输入字符串，包括 `encodeInto` 因目标容量不足而未消耗的后缀 |
+| `encode / encodeURI`、`encodeURIComponent`、`btoa` | URI 或 Base64 编码前的输入字符串 |
+
+`length` 与 JavaScript 的字符串 `.length` 相同，按 UTF-16 码元计数。空字符串为
+`"length":0,"payload":""`。双引号、反斜杠、换行、NUL 和非 ASCII 字符按 JSON 转义，
+解析外层 JSONL 即可恢复原字符串。需要解析序列化对象时再对 `JSON.stringify` 的
+`payload` 调用一次 `json.loads`。遇到未配对代理码元时可用 `repr` 查看。
+
+探针在调用入口决定采样和父节点，在取得字符串后提交事件。正文模式下，嵌套调用可能先于
+外层调用写入。探针复用已有结果，不重新调用 getter、`toJSON`、替换器或 `toString`。
+如果没有产生字符串，例如 `JSON.stringify(undefined)`、序列化抛错或输入转换失败，
+只记录原事件。编码输入的出现不保证后续编码成功。其他事件不增加这两个字段。
 
 ## 读取结果
 
@@ -78,9 +123,9 @@ XHR 的 `load` 监听器从 `resume/event` 的 `trigger_span_id` 找到投递任
 如果最后一次发送被 URL 过滤或没有发送，这两个字段均为 0。同步请求只有发送边界。
 编号只在本次 JSONL 内唯一，不写入请求头，也不代表服务端已经接收。
 
-日志只记名称和有限长度的来源或发送 URL。查询、片段、URL 用户信息以及 Blob 和 data URL 内容会被剔除。
-路径和文件名仍可能含敏感信息。记录器不采集 JS 源文、属性值、随机值、请求头、请求体或响应体。
-JSONL 文件按可打印 ASCII 输出，无法直接表示的字符和双引号、反斜杠替换为下划线。
+默认只记名称和有限长度的来源或发送 URL。URL 元数据会剔除查询、片段、用户信息以及 Blob 和 data URL 内容。
+路径和文件名仍可能含敏感信息。记录器不会单独采集 JS 源文、属性值、随机值、请求头、请求体或响应体。
+元数据中无法直接表示的字符和双引号、反斜杠替换为下划线。这些处理不适用于显式开启的正文。
 
 ## 实现范围
 
@@ -97,11 +142,15 @@ Promise 反应、queueMicrotask、计时器、动画帧、消息任务、事件�
 它不逐条记录 JS 指令，不覆盖所有 WebIDL 绑定、Wasm 内部、SharedWorker 端口、BroadcastChannel 的逐条发送关系或 TLS 帧。
 没有在窗口内注册的回调可能仅由当前脚本来源恢复。会话最多保留 65536 个脚本来源和 4096 个 Blob URL。
 
-主进程和 Worker 共享 4096 槽环形缓冲。生产者不写盘，使用共享 futex 唤醒空闲写线程。
-写线程按 16 KiB 批量提交，队列空闲时也会提交剩余行。
+主进程和 Worker 共享 4096 槽环形缓冲。生产者使用共享 futex 唤醒空闲写线程。
+正文模式在同一个 memfd 末尾按 `MAX_BYTES` 预留稀疏映射，按需分配物理页。生产者在 JS 字符串
+有效时直接把转义后的正文复制进去，事件编号和正文位置一起分配。写线程按 16 KiB 批量提交，
+更大的正文直接写入，已消费的整 MiB 共享页按批释放。队列空闲时也会提交剩余行。
+正文模式会增加复制和写盘开销，队列满时生产者最多重试约 2 秒。单条正文没有额外的预览长度上限。
 生产者为截断预留最后一个事件名额，写线程为截断预留 48 字节。
 预算耗尽或队列无法继续发布时，最后一行形如 `{"kind":"truncated","reason":"events"}`，
-原因还可以是 `bytes` 或 `queue`。关闭最多等待写线程 200 毫秒。写线程单独屏蔽
+原因还可以是 `bytes` 或 `queue`。放不下的整条事件由截断标记代替。默认关闭最多等待写线程
+200 毫秒，正文模式为 5 秒，调用方超时也可能提前结束进程。写线程单独屏蔽
 `SIGXFSZ`，达到系统文件大小限制时停止写入。磁盘故障、强杀或超时退出可能丢失尾部或留下不完整的最后一行。
 
 在 Linux 虚拟环境安装本分支的 wheel 后，可运行以下检查。回环测试只使用 127.0.0.1。

@@ -165,6 +165,39 @@ int main(int argc, char** argv) {
   else assert(rows.size() == 32000);
   for (size_t i = 0; i < rows.size(); ++i)
     assert(rows[i].find("\"span_id\":" + std::to_string(i + 1) + ",") != std::string::npos);
+  // Record the expected string by returned ticket. The caller overwrites
+  // its buffer immediately after publication, even across ring wraparound.
+  auto payloads = file("payloads");
+  setenv("RUYIJS_KEYPATH_PAYLOADS", "1", 1);
+  constexpr size_t perThread = 1600;
+  std::vector<std::string> expected(4 * perThread);
+  {
+    Process process;
+    assert(Settings() && Settings()->payloads && Settings()->maxBytes == 256 * 1024 * 1024);
+    std::vector<std::thread> producers;
+    for (unsigned i = 0; i < 4; ++i) {
+      producers.emplace_back([&, i] {
+        for (size_t j = 0; j < perThread; ++j) {
+          std::string value = std::to_string(j) + std::string(16 + j % 850, char('a' + i));
+          std::u16string units(value.begin(), value.end());
+          Payload text{units.size(), units.data()};
+          auto link = Emit({}, "encode", "test", {}, false, {}, &text);
+          assert(link && link.span <= expected.size());
+          units.assign(units.size(), u'!');
+          expected[link.span - 1] = ",\"length\":" + std::to_string(value.size()) +
+                                    ",\"payload\":\"" + value + "\"}";
+        }
+      });
+    }
+    for (auto& producer : producers) producer.join();
+  }
+  rows = Read(payloads);
+  assert(rows.size() == expected.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    assert(rows[i].find("\"span_id\":" + std::to_string(i + 1) + ",") != std::string::npos);
+    assert(!expected[i].empty() && rows[i].ends_with(expected[i]));
+  }
+  unsetenv("RUYIJS_KEYPATH_PAYLOADS");
   // An existing path (even a FIFO with no reader) cannot hold up shutdown.
   auto fifo = file("fifo");
   assert(mkfifo(fifo.c_str(), 0600) == 0);

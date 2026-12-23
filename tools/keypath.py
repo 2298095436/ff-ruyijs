@@ -112,19 +112,29 @@ static JSObject* KeypathHandler(JSObject* task) {
                '    ruyijs::keypath::Boundary("time", "Date");')
         before("    return DateNoArguments(cx, args);",
                '    ruyijs::keypath::Boundary("time", "new Date");')
+    elif name == "JSON.cpp":
+        after("bool json_parse(JSContext* cx, unsigned argc, Value* vp) {",
+              '  ruyijs::keypath::Boundary("serialize", "JSON.parse");')
+        after("bool json_stringify(JSContext* cx, unsigned argc, Value* vp) {",
+              '  ruyijs::keypath::StringBoundary keypathText("serialize", "JSON.stringify");')
+        before("    args.rval().setString(str);\n  } else {\n    args.rval().setUndefined();",
+               "    keypathText.Capture(str);")
     else:
         hooks = {
-            "String.cpp": [("str_encodeURI", "encode", "encodeURI"),
-                           ("str_decodeURI", "decode", "decodeURI"),
-                           ("str_encodeURI_Component", "encode", "encodeURIComponent"),
+            "String.cpp": [("str_decodeURI", "decode", "decodeURI"),
                            ("str_decodeURI_Component", "decode", "decodeURIComponent")],
             "Math.cpp": [("math_random", "random", "Math.random")],
-            "JSON.cpp": [("json_stringify", "serialize", "JSON.stringify"),
-                         ("json_parse", "serialize", "JSON.parse")],
         }
         for fn, kind, label in hooks[name]:
             after(f"bool {fn}(JSContext* cx, unsigned argc, Value* vp) {{",
                   f'  ruyijs::keypath::Boundary("{kind}", "{label}");')
+        if name == "String.cpp":
+            for fn, label, reserved in (("str_encodeURI", "encodeURI", "js_isUriReservedPlusPound"),
+                                        ("str_encodeURI_Component", "encodeURIComponent", "nullptr")):
+                after(f"bool {fn}(JSContext* cx, unsigned argc, Value* vp) {{",
+                      f'  ruyijs::keypath::StringBoundary keypathText("encode", "{label}");')
+                before(f"  return Encode(cx, str, {reserved}, args.rval());",
+                       "  keypathText.Capture(str);")
     return source
 
 

@@ -1,6 +1,7 @@
 #ifdef RUYIJS_KEYPATH
 #include "runtime/keypath_sink.h"
 
+#include "js/String.h"
 #include "vm/BoundFunctionObject.h"
 #include "vm/FrameIter.h"
 #include "vm/JSContext.h"
@@ -190,16 +191,51 @@ void NoteIonDisabled(uint32_t source) noexcept {
 
 // Sample only leaf events. Losing a schedule or a source span would orphan
 // every later event that points to it.
-static void Leaf(Link parent, const char* kind, std::string_view name) noexcept {
+static const Config* SampleLeaf() noexcept {
   const auto* config = Settings();
-  if (!config || !context) return;
-  if (!config->reads.empty() && !std::strcmp(kind, "read") && !Match(config->reads, name)) return;
-  if (config->boundaryEvery > 1 && context->boundaries++ % config->boundaryEvery) return;
-  Emit(parent, kind, name);
+  if (!config || !context) return nullptr;
+  if (config->boundaryEvery > 1 && context->boundaries++ % config->boundaryEvery) return nullptr;
+  return config;
 }
 
 void Boundary(const char* kind, std::string_view name) noexcept {
-  if (Link parent = Current()) Leaf(parent, kind, name);
+  if (Link parent = Current(); parent && SampleLeaf()) Emit(parent, kind, name);
+}
+
+StringBoundary::StringBoundary(const char* kind, const char* name) noexcept
+    : kind_(kind), name_(name) {
+  if (Link parent = Current()) {
+    if (const auto* config = SampleLeaf()) {
+      if (config->payloads) parent_ = parent;
+      else Emit(parent, kind, name);
+    }
+  }
+}
+
+StringBoundary::~StringBoundary() {
+  if (parent_) Emit(parent_, kind_, name_);
+}
+
+void StringBoundary::Capture(JSString* text) noexcept {
+  // StringBuilder, ArgToLinearString and btoa's character loop have
+  // already linearized the result. Never flatten a rope or call JS here.
+  if (!parent_ || !JS_StringIsLinear(text)) return;
+  JS::AutoCheckCannotGC nogc;
+  auto* linear = JS_ASSERT_STRING_IS_LINEAR(text);
+  Payload payload{JS_GetStringLength(text), nullptr};
+  if (JS::LinearStringHasLatin1Chars(linear))
+    payload.latin1 = JS::GetLatin1LinearStringChars(nogc, linear);
+  else
+    payload.twoByte = JS::GetTwoByteLinearStringChars(nogc, linear);
+  Emit(parent_, kind_, name_, {}, false, {}, &payload);
+  parent_ = {};
+}
+
+void StringBoundary::Capture(std::u16string_view text) noexcept {
+  if (!parent_) return;
+  Payload payload{text.size(), text.data()};
+  Emit(parent_, kind_, name_, {}, false, {}, &payload);
+  parent_ = {};
 }
 
 void Access(const char* iface, const char* member, int type) noexcept {
@@ -207,13 +243,14 @@ void Access(const char* iface, const char* member, int type) noexcept {
     if (Link parent = Current()) {
       char name[96];
       std::snprintf(name, sizeof(name), "%.42s.%.52s", iface, member);
-      Leaf(parent, "read", name);
+      const auto* config = Settings();
+      if (config && (config->reads.empty() || Match(config->reads, name)) && SampleLeaf())
+        Emit(parent, "read", name);
     }
   } else if (type == 2) {
     if (std::strcmp(iface, "Performance") == 0 && std::strcmp(member, "now") == 0)
       Boundary("time", "performance.now");
     else if (!std::strcmp(member, "atob")) Boundary("decode", member);
-    else if (!std::strcmp(member, "btoa")) Boundary("encode", member);
     else if (!std::strcmp(member, "structuredClone")) Boundary("serialize", member);
   }
 }

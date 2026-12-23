@@ -19,6 +19,7 @@ struct Config {
   uint32_t sampleEvery = 1;
   uint32_t boundaryEvery = 1;
   bool noIon = false;
+  bool payloads = false;
   bool Read();
   bool InWindow(uint64_t ms) const noexcept {
     return ms >= startMs && (!durationMs || ms - startMs < durationMs);

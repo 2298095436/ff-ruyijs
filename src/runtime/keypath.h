@@ -7,6 +7,7 @@
 struct JSContext;
 class JSScript;
 class JSObject;
+class JSString;
 
 namespace ruyijs::execution_scheduling {
 const char* PromiseJobKind(JSObject* handler) noexcept;
@@ -51,6 +52,22 @@ bool Selected(uint32_t source) noexcept;
 bool DisableIon(uint32_t source) noexcept;
 void NoteIonDisabled(uint32_t source) noexcept;
 void Boundary(const char* kind, std::string_view name) noexcept;
+// Sample once at entry. In payload mode defer the leaf until the native
+// operation has produced its string. Failure still records the original leaf.
+class StringBoundary final {
+ public:
+  StringBoundary(const char* kind, const char* name) noexcept;
+  ~StringBoundary();
+  StringBoundary(const StringBoundary&) = delete;
+  StringBoundary& operator=(const StringBoundary&) = delete;
+  void Capture(JSString* text) noexcept;
+  void Capture(std::u16string_view text) noexcept;
+
+ private:
+  Link parent_;
+  const char* kind_;
+  const char* name_;
+};
 void Access(const char* iface, const char* member, int type) noexcept;
 void Send(std::string_view method, std::string_view url) noexcept;
 Link LastSend() noexcept;

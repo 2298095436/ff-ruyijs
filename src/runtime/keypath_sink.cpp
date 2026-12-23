@@ -28,6 +28,7 @@ constexpr auto kExitBudget = std::chrono::milliseconds(200);
 struct Event {
   uint64_t us;
   uint32_t pid, trace, span, parent, trigger;
+  uint32_t length, payloadBytes;
   char kind[24], name[96], url[256];
 };
 struct Slot {
@@ -38,9 +39,12 @@ struct Slot {
 // One reader in the main process. Sessions, transports and worker processes
 // publish by ticket, with no mutex a killed worker could leave locked.
 static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
 struct Ring {
   const Clock::time_point start = Clock::now();
-  alignas(64) std::atomic<uint32_t> write{0};
+  // Reserve the ticket (low 32 bits) and payload end (high 32 bits) in
+  // one CAS. The reader consumes the two streams in exactly the same order.
+  alignas(64) std::atomic<uint64_t> write{0};
   std::atomic<uint32_t> samples{0};
   std::atomic<bool> overflow{false};
   std::atomic<bool> stopped{false};
@@ -49,8 +53,13 @@ struct Ring {
   Slot slots[kCapacity];
 };
 
+// A sparse extension of the same memfd, shared with workers. There is no
+// per-slot string limit or pointer into another process's heap.
+constexpr size_t kPageBatch = 1024 * 1024;
+constexpr size_t kTextStart = (sizeof(Ring) + kPageBatch - 1) / kPageBatch * kPageBatch;
+
 // FUTEX_PRIVATE would lose wakeups from child workers sharing the memfd.
-// Only the writer waits. Producers make a syscall only when it is asleep.
+// Producers only issue a wakeup when the reader is asleep.
 void Wake(Ring& ring) noexcept {
   if (ring.waiting.load() && ring.waiting.exchange(0))
     syscall(SYS_futex, &ring.waiting, FUTEX_WAKE, 1, nullptr, nullptr, 0);
@@ -60,12 +69,14 @@ struct Sink {
   int fd = -1;
   Config config;
   Ring* ring = nullptr;
+  size_t mappingBytes = 0;
+  char* text = nullptr;
   pthread_t thread{};
   std::atomic<bool> closing{false};
   bool worker = false;
 
   ~Sink() {
-    if (ring) munmap(ring, sizeof(Ring));
+    if (ring) munmap(ring, mappingBytes);
     if (fd >= 0) close(fd);
   }
 };
@@ -117,6 +128,40 @@ std::string_view Address(std::string_view url) noexcept {
   return url;
 }
 
+// Measure and then copy while the JS string is still pinned. Escape code
+// units, including isolated surrogates, so JSON decoding recovers the input
+// exactly and no embedded control character can start a new JSONL record.
+uint32_t Quote(const Payload& text, char* out, uint32_t limit) noexcept {
+  static constexpr char hex[] = "0123456789abcdef";
+  if (text.length > limit) return UINT32_MAX;
+  uint32_t size = 2;  // quotes, including for an empty string
+  if (out) *out++ = '"';
+  for (size_t i = 0; i < text.length; ++i) {
+    const char16_t c = text[i];
+    if (c < 32 || c >= 127) {
+      size += 6;
+      if (out) {
+        *out++ = '\\';
+        *out++ = 'u';
+        *out++ = hex[c >> 12];
+        *out++ = hex[(c >> 8) & 15];
+        *out++ = hex[(c >> 4) & 15];
+        *out++ = hex[c & 15];
+      }
+    } else {
+      if (c == '"' || c == '\\') {
+        ++size;
+        if (out) *out++ = '\\';
+      }
+      ++size;
+      if (out) *out++ = char(c);
+    }
+    if (size > limit) return UINT32_MAX;
+  }
+  if (out) *out = '"';
+  return size;
+}
+
 bool Write(int fd, const char* data, size_t size) noexcept {
   for (unsigned tries = 0; size && tries < 8; ++tries) {
     ssize_t n = write(fd, data, size);
@@ -142,6 +187,7 @@ struct Batch {
 
   bool Append(int fd, const char* line, size_t length) noexcept {
     if (used + length > sizeof(data) && !Flush(fd)) return false;
+    if (length > sizeof(data)) return Write(fd, line, length);
     std::memcpy(data + used, line, length);
     used += length;
     return true;
@@ -169,22 +215,31 @@ void* Drain(void* opaque) noexcept {
   int fd = -1;
   Batch batch;
   uint32_t count = 0, bytes = 0;
+  size_t consumed = 0, released = 0;
   const char* reason = nullptr;
   // The terminal marker consumes both an event and its actual file bytes.
   constexpr size_t reserve = 48;
-  unsigned stalled = 0;
+  Clock::time_point stalled{};
   for (;;) {
     const uint32_t head = ring.read.load(std::memory_order_relaxed);
     auto& slot = ring.slots[head % kCapacity];
     if (!slot.ready.load(std::memory_order_acquire)) {
       if (!batch.Flush(fd)) break;
       const bool finishing = sink.closing.load() || ring.overflow.load();
-      const bool pending = head != ring.write.load();
+      const bool pending = head != uint32_t(ring.write.load());
       // A worker may die after reserving its ticket. Preserve the contiguous
       // prefix, including when the missing ticket is the very first one.
-      if (pending && ++stalled >= (finishing ? 10u : 1000u)) {
-        reason = "queue";
-        break;
+      if (pending) {
+        // Other producers can wake the reader many times while one large
+        // string is being copied. Count elapsed time, not wakeups.
+        const auto now = Clock::now();
+        if (stalled == Clock::time_point{}) stalled = now;
+        const auto grace = sink.config.payloads ? std::chrono::seconds(5)
+                                               : std::chrono::milliseconds(finishing ? 10 : 1000);
+        if (now - stalled >= grace) {
+          reason = "queue";
+          break;
+        }
       }
       if (!pending && finishing) {
         if (ring.overflow.load()) reason = "queue";
@@ -200,30 +255,50 @@ void* Drain(void* opaque) noexcept {
       ring.waiting.store(0);
       continue;
     }
-    stalled = 0;
+    stalled = {};
     if (fd < 0) {
       fd = Open(sink.config);
       if (fd < 0) break;
     }
     if (count + 1 >= sink.config.maxEvents) { reason = "events"; break; }
+    if (slot.event.payloadBytes == UINT32_MAX) { reason = "bytes"; break; }
     Event event = slot.event;
     slot.ready.store(false, std::memory_order_release);
     ring.read.store(head + 1, std::memory_order_release);
-    char line[640];
+    char line[704];
     uint32_t requestId = 0;
     if (!std::strcmp(event.kind, "necko.send")) requestId = event.span;
     if (!std::strcmp(event.kind, "resume") && !std::strcmp(event.name, "http"))
       requestId = event.trigger;
     int len = std::snprintf(line, sizeof(line),
         "{\"us\":%llu,\"pid\":%u,\"trace_id\":%u,\"span_id\":%u,\"parent_span_id\":%u,"
-        "\"trigger_span_id\":%u,\"kind\":\"%s\",\"name\":\"%s\",\"url\":\"%s\",\"request_id\":%u}\n",
+        "\"trigger_span_id\":%u,\"kind\":\"%s\",\"name\":\"%s\",\"url\":\"%s\",\"request_id\":%u",
         static_cast<unsigned long long>(event.us), event.pid, event.trace, event.span,
         event.parent, event.trigger, event.kind, event.name, event.url, requestId);
-    if (len <= 0 || size_t(len) >= sizeof(line) ||
-        bytes + size_t(len) + reserve > sink.config.maxBytes) { reason = "bytes"; break; }
+    if (len <= 0 || size_t(len) >= sizeof(line)) { reason = "bytes"; break; }
+    if (event.payloadBytes) {
+      int extra = std::snprintf(line + len, sizeof(line) - len,
+          ",\"length\":%u,\"payload\":", event.length);
+      if (extra <= 0 || size_t(extra) >= sizeof(line) - len) { reason = "bytes"; break; }
+      len += extra;
+    }
+    const size_t total = size_t(len) + event.payloadBytes + 2;
+    if (bytes + total + reserve > sink.config.maxBytes) { reason = "bytes"; break; }
     if (!batch.Append(fd, line, size_t(len))) break;
+    if (event.payloadBytes) {
+      if (!batch.Append(fd, sink.text + consumed, event.payloadBytes)) break;
+      consumed += event.payloadBytes;
+      // Append has copied or written these pages. Only discard whole pages
+      // strictly before the next ticket, never a concurrent producer's data.
+      const size_t end = consumed / kPageBatch * kPageBatch;
+      if (end > released) {
+        madvise(sink.text + released, end - released, MADV_REMOVE);
+        released = end;
+      }
+    }
+    if (!batch.Append(fd, "}\n", 2)) break;
     ++count;
-    bytes += uint32_t(len);
+    bytes += uint32_t(total);
   }
   ring.stopped.store(true);
   if (reason && fd < 0) fd = Open(sink.config);
@@ -243,23 +318,26 @@ void Start(bool worker) {
   auto sink = std::make_shared<Sink>();
   if (!sink->config.Read()) return;
   sink->worker = worker;
+  const size_t size = sink->config.payloads ? kTextStart + sink->config.maxBytes : sizeof(Ring);
   // ftruncate on a memfd is subject to RLIMIT_FSIZE too. Do not change the
   // JS thread's signal mask or attempt a mapping that cannot fit.
   rlimit limit{};
-  if (!worker && (getrlimit(RLIMIT_FSIZE, &limit) || limit.rlim_cur < sizeof(Ring))) return;
+  if (!worker && (getrlimit(RLIMIT_FSIZE, &limit) || limit.rlim_cur < size)) return;
   int fd = worker ? kChildFd : memfd_create("ruyijs-keypath", MFD_CLOEXEC);
   if (fd < 0) return;
   if (worker) {
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != sizeof(Ring) ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != off_t(size) ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return;
-  } else if (ftruncate(fd, sizeof(Ring)) != 0) {
+  } else if (ftruncate(fd, off_t(size)) != 0) {
     close(fd);
     return;
   }
-  void* memory = mmap(nullptr, sizeof(Ring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (memory == MAP_FAILED) { close(fd); return; }
   sink->fd = fd;
+  sink->mappingBytes = size;
+  if (sink->config.payloads) sink->text = static_cast<char*>(memory) + kTextStart;
   sink->ring = worker ? static_cast<Ring*>(memory) : new (memory) Ring;
   if (!worker) {
     auto* pin = new std::shared_ptr<Sink>(sink);
@@ -283,7 +361,7 @@ Process::~Process() {
   if (!sink->worker) {
     sink->closing.store(true);
     Wake(*sink->ring);
-    auto deadline = Clock::now() + kExitBudget;
+    auto deadline = Clock::now() + (sink->config.payloads ? std::chrono::seconds(5) : kExitBudget);
     auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count();
     timespec end{ns / 1000000000, ns % 1000000000};
     if (pthread_clockjoin_np(sink->thread, nullptr, CLOCK_MONOTONIC, &end) != 0)
@@ -318,25 +396,45 @@ bool Sample() noexcept {
 }
 
 Link Emit(Link parent, const char* kind, std::string_view name,
-          std::string_view url, bool request, Link trigger) noexcept {
+          std::string_view url, bool request, Link trigger, const Payload* payload) noexcept {
   auto* sink = active.load();
   if (!sink || !Recording(*sink)) return {};
   if (request && !sink->config.requests.empty() && !Match(sink->config.requests, url)) return {};
   auto& ring = *sink->ring;
   const auto now = Age(ring);
   if (!sink->config.InWindow(now / 1000)) return {};
-  uint32_t ticket = ring.write.load(std::memory_order_relaxed);
-  for (unsigned tries = 0; tries < 32; ++tries) {
-    if (ticket >= sink->config.maxEvents) return {};
+  const uint32_t limit = sink->config.maxBytes;
+  if (!sink->config.payloads) payload = nullptr;
+  const uint32_t size = payload ? Quote(*payload, nullptr, limit) : 0;
+  uint64_t position = ring.write.load(std::memory_order_relaxed);
+  Clock::time_point deadline{};
+  for (unsigned tries = 0; ; ++tries) {
+    const uint32_t ticket = uint32_t(position);
+    if (ticket >= sink->config.maxEvents || !Recording(*sink)) return {};
     const auto head = ring.read.load(std::memory_order_acquire);
-    if (ticket < head) { ticket = ring.write.load(); continue; }
-    if (ticket - head >= kCapacity) break;
-    if (!ring.write.compare_exchange_weak(ticket, ticket + 1)) continue;
+    if (ticket < head) { position = ring.write.load(); continue; }
+    if (ticket - head >= kCapacity || tries >= 32) {
+      if (!sink->config.payloads) break;
+      // An occasional large write can fill the queue. In payload mode give
+      // the reader time to catch up without holding a ticket or a mutex.
+      if (deadline == Clock::time_point{}) deadline = Clock::now() + std::chrono::seconds(2);
+      if (Clock::now() >= deadline) break;
+      const timespec pause{0, 500000L};
+      nanosleep(&pause, nullptr);
+      tries = 0;
+      position = ring.write.load();
+      continue;
+    }
+    const uint32_t offset = uint32_t(position >> 32);
+    const bool tooLarge = size > limit - offset;
+    const uint64_t next = position + 1 + (tooLarge ? 0 : uint64_t(size) << 32);
+    if (!ring.write.compare_exchange_weak(position, next)) continue;
     Slot& slot = ring.slots[ticket % kCapacity];
     // Reserve the last ticket for the marker. Stop producers immediately,
     // even if the writer is busy flushing an earlier batch to disk.
-    if (ticket + 1 == sink->config.maxEvents) {
+    if (ticket + 1 == sink->config.maxEvents || tooLarge) {
       ring.stopped.store(true);
+      slot.event.payloadBytes = UINT32_MAX;
       slot.ready.store(true, std::memory_order_release);
       Wake(ring);
       return {};
@@ -349,6 +447,9 @@ Link Emit(Link parent, const char* kind, std::string_view name,
     event.span = link.span;
     event.parent = parent.span;
     event.trigger = parent && parent.trace == trigger.trace ? trigger.span : 0;
+    event.length = payload ? uint32_t(payload->length) : 0;
+    event.payloadBytes = size;
+    if (payload) Quote(*payload, sink->text + offset, size);
     Copy(event.kind, kind);
     Copy(event.name, name);
     Copy(event.url, Address(url));
@@ -357,7 +458,7 @@ Link Emit(Link parent, const char* kind, std::string_view name,
     Wake(ring);
     return link;
   }
-  if (ticket >= sink->config.maxEvents) return {};
+  if (uint32_t(position) >= sink->config.maxEvents) return {};
   ring.overflow.store(true);
   Wake(ring);
   return {};
