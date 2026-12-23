@@ -385,6 +385,24 @@ class BytecodeTests(unittest.TestCase):
                 return first, ctx.eval("Math.random()", filename=OTHER)
         self.assertEqual(run("plain", False), run("insert", True))
 
+    def test_seed_after_handler_replacement(self):
+        def value(budget):
+            path = self.directory / str(budget)
+            with self.record(path, MAX_BYTES=budget, SEED=123) as ctx:
+                ctx.eval("""
+                    let got=0, button=document.createElement("button");
+                    function foreign(){got=Math.random()}
+                    button.onclick=()=>1; void 0
+                """, filename=OTHER)
+                ctx.eval("for(let i=0;i<12000;++i) void i", filename=ROOT)
+                ctx.eval("button.onclick=foreign; void 0", filename=ROOT)
+                return ctx.eval("button.click(); got", filename=OTHER)
+        expected = value(20_000_000)
+        self.assertGreater(expected, 0)
+        self.assertEqual(value(48), expected)
+        with self.assertRaisesRegex(IncompleteTrace, "budget"):
+            list(Trace(self.directory / "48"))
+
     def test_worker_import(self):
         with self.record() as ctx:
             ctx.configure_clock("logical", epoch_ms=1700000000000)

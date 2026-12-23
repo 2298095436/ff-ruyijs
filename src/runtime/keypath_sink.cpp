@@ -392,7 +392,11 @@ const Config* Settings() noexcept {
 }
 
 #ifdef RUYIJS_BYTECODE
-bool LinksEnabled() noexcept { return bytecode::Active() || Enabled(); }
+bool LinksEnabled() noexcept {
+  // A replaced event handler can still inherit a deterministic random
+  // stream after the bytecode writer has exhausted its budget.
+  return bytecode::Active() || bytecode::Want(bytecode::Seeded) || Enabled();
+}
 #endif
 
 bool Enabled() noexcept {
