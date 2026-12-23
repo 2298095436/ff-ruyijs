@@ -1,5 +1,7 @@
 include README.md LICENSE NOTICE pyproject.toml setup.py runtime.json
 include tools/wheel_runtime.py
+include native/bytecode/format.h
+recursive-include native/bytecode/offline *.cpp *.h
 recursive-include python/ruyijs *.py
 include examples/README.md examples/google/google_search.py examples/boss/boss.py
 recursive-include examples/turnstile *.py *.md

@@ -97,6 +97,7 @@ case "$step" in
       if [[ -n "${RUYIJS_BUNDLE_BYTECODE:-}" ]]; then
         (cd "$root" && sha256sum build/bytecode-linux/dist/js-bytecode)
         (cd "$runtime/.." && sha256sum _runtime/dist/js-bytecode)
+        (cd "$runtime/.." && sha256sum bytecode/_ruyibc.so)
       fi
     } > "$RUNNER_TEMP/runtime-sha256.txt"
     "${clean[@]}" "$venv/bin/python" -c "import ruyijs; print(ruyijs.__version__, '$runtime')"

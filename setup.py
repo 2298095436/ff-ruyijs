@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import sys
 
@@ -26,6 +27,8 @@ class PlatformDistribution(Distribution):
 class BuildPython(build_py):
     def get_outputs(self, include_bytecode=True):
         outputs = list(super().get_outputs(include_bytecode=include_bytecode))
+        if sys.platform in ("linux", "darwin"):
+            outputs.append(str(Path(self.build_lib) / "ruyijs/bytecode/_ruyibc.so"))
         for relative in ("ruyijs/examples", "ruyijs_necko", "necko"):
             folder = Path(self.build_lib) / relative
             if folder.exists():
@@ -37,6 +40,11 @@ class BuildPython(build_py):
         super().run()
         project = Path(__file__).resolve().parent
         target = Path(self.build_lib) / "ruyijs/_runtime"
+        if sys.platform in ("linux", "darwin"):
+            # Standalone ctypes library, independent of the three JS executables.
+            offline = runpy.run_path(str(project / "python/ruyijs/bytecode/_build.py"))
+            offline["compile_library"](project, target.parent / "bytecode" / offline["LIBRARY"],
+                                       wheel=True)
         if tag == "win_amd64":
             runtime = obtain_runtime(project)
             if target.exists():

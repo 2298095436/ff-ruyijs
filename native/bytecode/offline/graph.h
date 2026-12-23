@@ -1,0 +1,270 @@
+#pragma once
+
+#include "fold.h"
+#include "scan.h"
+
+#include <deque>
+
+namespace ruyijs::bytecode::offline {
+
+// A local reference is never exposed as an event id. References remain
+// compact even in a window near the end of a multi-billion-event trace.
+using Ref = uint32_t;
+using Refs = std::vector<Ref>;
+using Edges = std::span<const Ref>;
+
+enum class Unknown : uint8_t {
+  None, Stack, Frame, Container, Indirect, Spread, Receiver, Argument, Name,
+  Environment, Observed, Heap, Other, Native, NativeException, Exception,
+  WindowInput, WindowResult
+};
+inline constexpr const char* reasons[] = {
+    "", "stack input unavailable", "frame input", "argument container",
+    "indirect arguments", "spread arguments", "receiver", "dynamic argument",
+    "dynamic name resolution", "environment input", "observed property write",
+    "heap read", "heap or environment read", "native boundary", "native exception",
+    "exception", "window input", "window result unavailable"};
+
+struct Node {
+  uint64_t index;
+  uint32_t stream, frame, script, pc;
+  uint32_t first = 0, count = 0, output = 0;
+  uint16_t size = 0;
+  Unknown unknown = Unknown::None;
+  bool native : 1 = false;
+  bool constant : 1 = false;
+};
+static_assert(sizeof(Node) == 40);
+
+inline string stringKey(Bytes v) {
+  return {reinterpret_cast<const char*>(v.data() + 6), size_t(2 * v[5])};
+}
+inline string numericKey(int64_t n) {
+  string key;
+  for (char c : std::to_string(n)) {
+    key += c;
+    key += '\0';
+  }
+  return key;
+}
+
+struct Field {
+  uint64_t object = 0;
+  string key;
+};
+
+inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
+  if (e.inputs.empty()) return {};
+  Cursor cur(e.inputs);
+  auto object = identity(value(cur));
+  if (!object) return {};
+  auto& op = e.opcode->name;
+  if (op == "InitElemArray") return {object, numericKey(immediate)};
+  if (op.find("Elem") != string::npos) {
+    if (!cur.left()) return {};
+    atom = value(cur);
+  }
+  if (completeString(atom)) return {object, stringKey(atom)};
+  double n;
+  if (number(atom, n) && std::trunc(n) == n && std::abs(n) < 9007199254740992.0)
+    return {object, numericKey(int64_t(n))};
+  return {};
+}
+
+// Keep insertion order for native arguments. A property delete removes a
+// writer, so a later assignment starts a new position in the observation.
+class Fields {
+  std::unordered_map<string, size_t> positions_;
+  Refs writers_;
+ public:
+  void put(const string& key, Ref ref) {
+    auto [it, added] = positions_.try_emplace(key, writers_.size());
+    if (added) writers_.push_back(ref);
+    else writers_[it->second] = ref;
+  }
+  void erase(const string& key) {
+    auto it = positions_.find(key);
+    if (it == positions_.end()) return;
+    writers_[it->second] = 0;
+    positions_.erase(it);
+  }
+  Ref get(const string& key) const {
+    auto it = positions_.find(key);
+    return it == positions_.end() ? 0 : writers_[it->second];
+  }
+  const Refs& writers() const { return writers_; }
+};
+
+struct Observations {
+  Refs writes;
+  std::unordered_set<Ref> seen;
+  void include(const Fields& fields) {
+    for (auto ref : fields.writers())
+      if (ref && seen.insert(ref).second) writes.push_back(ref);
+  }
+};
+
+struct Boundary {
+  Ref node = 0;
+  Data name;
+  Refs calls;
+  Observations inputs;
+};
+
+struct Mutation {
+  enum { None, Global, Binding, Write, Delete } kind = None;
+  Field field;
+  uint32_t slot = 0;
+};
+
+struct Activation {
+  Ref last = 0, result = 0, receiver = 0;
+  bool direct = false;
+  Refs args, stack, called, partialCall;
+  std::unordered_map<uint64_t, Ref> slots;
+  Fields* mapped = nullptr;
+  std::vector<Boundary> natives;
+  Mutation mutation;
+
+  void observeReturn(Ref index) {
+    if (natives.empty()) called.push_back(index);
+    else natives.back().calls.push_back(index);
+  }
+};
+
+struct Flow {
+  std::deque<Activation> frames;
+  std::unordered_map<string, Ref> globals;
+  std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
+  std::unordered_map<uint64_t, Fields> properties;
+  void observe(Observations& inputs, Bytes v) const {
+    if (auto id = identity(v)) {
+      auto it = properties.find(id);
+      if (it != properties.end()) inputs.include(it->second);
+    }
+  }
+};
+
+struct Walk {
+  enum Flag : uint8_t { Seen = 1, Input = 2, Constant = 4 };
+  std::vector<uint8_t> flags;
+  Ref root = 0;
+  bool fold = false;
+};
+
+class Graph : public All {
+  Trace& trace_;
+  uint64_t maxNodes_;
+  std::unordered_map<uint32_t, Flow> flows_;
+  std::deque<Node> nodes_{{}};
+  Refs edges_, scratch_, returns_;
+  Data outputs_;
+
+  Ref add(const Event& e, Edges inputs, Unknown unknown, bool native = false) {
+    if (nodes_.size() > maxNodes_)
+      throw Error("IR exceeds " + std::to_string(maxNodes_) +
+                  " nodes, choose a window or raise max_nodes");
+    auto& f = *e.frame;
+    auto ref = Ref(nodes_.size());
+    auto& n = nodes_.emplace_back(Node{e.index, e.stream->id, f.id, f.script, f.pc});
+    n.unknown = unknown;
+    n.native = native;
+    require(inputs.size() <= UINT32_MAX - edges_.size(), "too many graph edges");
+    n.first = uint32_t(edges_.size());
+    for (Ref input : inputs) if (input) edges_.push_back(input);
+    n.count = uint32_t(edges_.size() - n.first);
+    return ref;
+  }
+
+  void extend(Ref ref, Edges more) {
+    if (!ref || more.empty()) return;
+    auto& n = nodes_[ref];
+    require(n.count + more.size() <= UINT32_MAX - edges_.size(), "too many graph edges");
+    uint32_t at = uint32_t(edges_.size());
+    for (uint32_t i = 0; i < n.count; ++i) edges_.push_back(edges_[n.first + i]);
+    n.first = at;
+    edges_.insert(edges_.end(), more.begin(), more.end());
+    n.count += more.size();
+  }
+
+  void finishCalls(Activation& f) {
+    extend(f.last, f.called);
+    f.called.clear();
+  }
+
+  void save(Node& n, Bytes bytes, Bytes name = {}) {
+    require(name.size() + bytes.size() <= UINT16_MAX &&
+            name.size() + bytes.size() <= UINT32_MAX - outputs_.size(), "graph value limit");
+    n.output = uint32_t(outputs_.size());
+    n.size = uint16_t(name.size() + bytes.size());
+    if (!name.empty()) outputs_.insert(outputs_.end(), name.begin(), name.end());
+    if (!bytes.empty()) outputs_.insert(outputs_.end(), bytes.begin(), bytes.end());
+  }
+
+  void result(Ref ref, Bytes v, string_view op) {
+    auto& n = nodes_[ref];
+    save(n, v);
+    n.constant = false;
+    if (v.empty() || n.unknown != Unknown::None || !primitive(v)) return;
+    Cursor cur(v);
+    if (value(cur).size() != v.size()) return;
+    if (oneOf(op, {"Zero", "One", "Int8", "Uint16", "Uint24", "Int32", "Double",
+                   "True", "False", "Null", "String"})) {
+      n.constant = true;
+    } else if (n.count && n.count <= 2) {
+      auto inputs = deps(n);
+      auto& first = nodes_[inputs[0]];
+      if (!first.constant) return;
+      Bytes second;
+      if (n.count == 2) {
+        auto& other = nodes_[inputs[1]];
+        if (!other.constant) return;
+        second = valuesOf(other);
+      }
+      n.constant = fold(op, valuesOf(first), second, v);
+    }
+  }
+
+  void op(const Event&, Flow&, Activation&);
+  void enter(const Event&, Flow&);
+  void leave(const Event&, Flow&);
+  void commit(const Event&, Flow&, Activation&);
+
+ public:
+  Graph(Trace& t, uint64_t maxNodes) : trace_(t), maxNodes_(maxNodes) {
+    require(maxNodes && maxNodes < UINT32_MAX, "max_nodes must be in [1, 4294967294]");
+  }
+
+  size_t size() const { return nodes_.size() - 1; }
+  const Node& node(Ref r) const { return nodes_.at(r); }
+  const Refs& returns() const { return returns_; }
+  Edges deps(const Node& n) const { return Edges(edges_).subspan(n.first, n.count); }
+  Bytes valuesOf(const Node& n, Bytes* name = nullptr) const {
+    auto b = Bytes(outputs_).subspan(n.output, n.size);
+    if (!n.native || b.empty()) return b;
+    Cursor cur(b);
+    auto label = value(cur);
+    if (name) *name = label;
+    return cur.take(cur.left());
+  }
+
+  void start(Trace&, Stream& s) {
+    auto& frames = flows_[s.id].frames;
+    frames.resize(s.frames.size());
+    size_t i = 0;
+    for (auto n : s.natives) {
+      while (i < s.frames.size() && s.frames[i].id != n.frame) ++i;
+      require(i < s.frames.size(), "missing frame in checkpoint");
+      frames[i].natives.emplace_back();
+    }
+  }
+
+  void record(const Event&);
+  void end(Trace&);
+  Ref find(uint64_t id) const;
+  Walk walk(uint64_t sink, std::span<const uint64_t> inputs, bool fold) const;
+  string taint(const Walk&) const;
+  string ir(Ref ref, const Walk* walk = nullptr) const;
+};
+
+}  // namespace ruyijs::bytecode::offline

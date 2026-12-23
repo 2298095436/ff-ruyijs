@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from ruyijs import Context, Engine, get_runtime_path
-from ruyijs.bytecode import Analysis, FormatError, IncompleteTrace, Trace, dispatchers
+from ruyijs.bytecode import Analysis, FormatError, IncompleteTrace, Index, Trace, dispatchers
 
 ROOT = "https://offline.invalid/demo.js"
 OTHER = "https://offline.invalid/other.js"
@@ -428,8 +428,25 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(len({r["pid"] for r in rows}), 2)
         nested, = [s for s in t.sources.values() if s.origin == "eval"]
         lineage = [s for s in t.lineage(nested.id) if "origin" in s]
+        result = subprocess.check_output([sys.executable, "-m", "ruyijs.bytecode", "lineage",
+                                          self.path, str(nested.id)], timeout=30)
+        self.assertEqual(json.loads(result), list(t.lineage(nested.id)))
         self.assertEqual([s["origin"] for s in lineage], ["eval", "import", "worker", "root"])
         self.assertEqual([t.sources[s["id"]].text for s in lineage[:3]], ["x+1", helper, worker])
+        index = Index(self.path)
+        index.build()
+        part = self.directory / "worker.rbw"
+        index.extract(part, stream=nested.stream, function="helper")
+        view = Trace(part)
+        self.assertEqual(view.summary()["streams"], 1)
+        self.assertEqual(list(view.streams), [nested.stream])
+        for s in lineage:
+            self.assertEqual(view.sources[s["id"]].metadata(), t.sources[s["id"]].metadata())
+            self.assertFalse(view.sources[s["id"]].data)
+        self.assertNotIn(worker.encode(), part.read_bytes())
+        self.assertNotIn(worker.encode(), index.index.read_bytes())
+        with self.assertRaisesRegex(FormatError, "original"):
+            list(view.lineage(nested.id))
 
     def test_worker(self):
         body = "onmessage=e=>Promise.resolve(e.data).then(n=>postMessage(eval('n+1')))"
@@ -498,6 +515,136 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(len(t.streams), 4)
         self.assertEqual(len(t.sources), 4)
         self.assertTrue(all(not st["selected_jit"] for st in t.stats.values()))
+        index = Index(self.path)
+        index.build()
+        with self.assertRaisesRegex(FormatError, "stream"):
+            index.extract(self.directory / "all.rbw", start_op=1, count=1)
+        for call in index.windows():
+            path = self.directory / f'stream-{call["stream"]}.rbw'
+            index.extract(path, stream=call["stream"], frame=call["frame"])
+            view = index.trace(stream=call["stream"], frame=call["frame"])
+            self.assertEqual(view.summary()["streams"], 1)
+            self.assertEqual(list(view.streams), [call["stream"]])
+            expected = (r for r in Trace(self.path) if r["stream"] == call["stream"]
+                        and call["first"] <= r["index"] <= call["last"])
+            self.assertEqual(list(Trace(path)), list(expected))
+
+    def test_index_tasks_and_call_windows(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.configure_clock("logical", epoch_ms=1700000000000)
+            ctx.eval("""
+                function calc(x) { return Math.max(7, x + 1) }
+                function later() { return calc(41) }
+                calc(10); calc(20); setTimeout(later, 3)
+            """, filename=ROOT)
+            ctx.advance(50, max_tasks=10)
+        trace, rows = self.read()
+        index = Index(self.path)
+        summary = index.build()
+        self.assertEqual(summary, Trace(self.path).summary())
+        self.assertEqual(summary, index.trace().summary())
+        self.assertEqual(list(index.trace()), rows)
+        self.assertEqual(Analysis(index.trace()).taint(), Analysis(Trace(self.path)).taint())
+        with self.assertRaisesRegex(FormatError, "max_nodes"):
+            Analysis(index.trace(), max_nodes=1)
+        self.assertEqual(index.index.stat().st_mode & 0o077, 0)
+        calls = index.windows(function="calc")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(index.windows(script=calls[0]["script"]), calls)
+        target = sorted(calls, key=lambda c: c["first"])[1]
+        with self.assertRaisesRegex(FormatError, "multiple"):
+            index.extract(self.directory / "bad.rbw", function="calc")
+        window = self.directory / "call.rbw"
+        info = index.extract(window, function="calc", occurrence=2)
+        self.assertEqual(info["ops"], target["ops"])
+        self.assertEqual(window.stat().st_mode & 0o077, 0)
+        expected = rows[target["first"] - 1:target["last"]]
+        self.assertEqual(expected[0]["kind"], "enter")
+        self.assertEqual(expected[-1]["kind"], "leave")
+        self.assertEqual(expected[-1]["value"], 21)
+        self.assertEqual(list(index.trace(frame=target["frame"])), expected)
+        self.assertEqual(list(Trace(window)), expected)
+        task, = [c for c in index.windows(tasks=True) if c["name"] == "later"]
+        self.assertEqual(task["task_phase"], "resume")
+        self.assertEqual(trace.tasks[task["task"]]["parent"], task["task_parent"])
+        self.assertEqual(index.windows(task=task["task_parent"]), [task])
+        nested, = index.windows(task=task["task"], function="calc")
+        self.assertEqual(nested["caller"], task["frame"])
+        task_file = self.directory / "task.rbw"
+        index.extract(task_file, task=task["task"])
+        self.assertEqual(list(Trace(task_file)), rows[task["first"] - 1:task["last"]])
+        direct = Analysis(index.trace(task=task["task_parent"]))
+        self.path.unlink()
+        index.index.unlink()
+        standalone = Analysis(Trace(task_file))
+        self.assertEqual(direct.trace.scripts, standalone.trace.scripts)
+        self.assertEqual(direct.trace.sources, standalone.trace.sources)
+        self.assertEqual(direct.trace.tasks, standalone.trace.tasks)
+        sid = task["stream"]
+        self.assertEqual(direct.trace.streams[sid].opcodes, standalone.trace.streams[sid].opcodes)
+        self.assertEqual(direct.taint(), standalone.taint())
+        self.assertEqual(list(direct.slice(fold=True)), list(standalone.slice(fold=True)))
+        self.assertEqual(standalone.nodes[standalone.returns[-1]].values, (42,))
+        self.assertTrue(standalone.trace.window)
+
+    def test_window_starts_inside_call_operands(self):
+        with self.record() as ctx:
+            ctx.eval("function take(x,y){return y+1} take(37,37)", filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        full = Analysis(Trace(self.path))
+        x, y = [n.index for n in full.nodes.values() if n.op == "Int8"]
+        for start in (x, y):
+            path = self.directory / f"args-{start}.rbw"
+            index.extract(path, first=start)
+            for trace in (index.trace(first=start), Trace(path)):
+                graph = Analysis(trace)
+                get, = [node for node in graph.nodes.values() if node.op == "GetArg"]
+                self.assertEqual(get.deps, (y,))
+                self.assertEqual(graph.taint(sources=[i for i in (x, y) if i >= start])["reached"], [y])
+                self.assertEqual(graph.nodes[graph.returns[-1]].values, (38,))
+        cut = Analysis(index.trace(first=y + 1))
+        get, = [node for node in cut.nodes.values() if node.op == "GetArg"]
+        self.assertEqual(get.opaque, "window input")
+        self.assertFalse(get.deps)
+
+    def test_seek_restart_and_graph_cursors(self):
+        with self.record() as ctx:
+            ctx.eval("""
+                function run(n) {
+                    let x = 0;
+                    for (let i = 0; i < n; ++i) x += i % 2 ? 9 : 1;
+                    return x;
+                }
+                run(4200)
+            """, filename=ROOT)
+        index = Index(self.path)
+        info = index.build()
+        self.assertGreater(info["blocks"], 64)
+        self.assertEqual(dispatchers(Trace(self.path)), dispatchers(index.trace()))
+        start = info["counts"]["op"] - 3000
+        path = self.directory / "restart.rbw"
+        window = index.extract(path, start_op=start, count=2000)
+        expected = [r for r in Trace(self.path) if window["first"] <= r["index"] <= window["last"]]
+        self.assertEqual(expected, list(Trace(path)))
+        self.assertEqual(sum(r["kind"] == "op" for r in expected), 2000)
+        self.assertEqual(expected[0]["kind"], "op")
+        self.assertEqual(dispatchers(Trace(path)), dispatchers(index.trace(first=window["first"],
+                                                                          last=window["last"])))
+        graph = Analysis(Trace(path))
+        self.assertEqual(len(graph.nodes), 2000)
+        it = graph.nodes.values()
+        first = next(it)
+        self.assertEqual(first, graph.nodes[first.index])
+        self.assertEqual(graph.taint(first.index)["sink"], first.index)
+        self.assertEqual(sum(1 for _ in it), len(graph.nodes) - 1)
+        self.assertEqual(list(graph.nodes), [e["index"] for e in expected if e["kind"] == "op"])
+        self.assertTrue(any(n.opaque == "window input" for n in graph.nodes.values()))
+        with self.assertRaisesRegex(FormatError, "exceeds"):
+            Analysis(Trace(path), max_nodes=1999)
+        with self.assertRaisesRegex(ValueError, "source"):
+            graph.taint(first.index, sources=[1])
+        self.assertEqual(graph.taint()["sink"], list(graph.nodes)[-1])
 
     def test_budget_and_corrupt_files(self):
         with self.record(MAX_BYTES=40000) as ctx:
@@ -510,6 +657,11 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(trace.status, "budget")
         with self.assertRaisesRegex(FormatError, "complete recording"):
             Analysis(Trace(self.path, allow_partial=True))
+        index = Index(self.path)
+        with self.assertRaisesRegex(IncompleteTrace, "budget"):
+            index.build()
+        self.assertFalse(index.index.exists())
+        self.assertFalse(list(self.directory.glob("*.tmp-*")))
         data = self.path.read_bytes()
         for i, content in enumerate((data[:5], data[:-2], data[:8] + b"\xff" + data[9:],
                                      data[:48] + b"\x00\x00" + data[50:],
@@ -542,6 +694,112 @@ class BytecodeTests(unittest.TestCase):
             path.write_bytes(damaged)
             with self.assertRaisesRegex(FormatError, error):
                 list(Trace(path, allow_partial=True))
+
+    def test_cut_inside_native_and_arguments(self):
+        with self.record() as ctx:
+            args = ",".join(map(str, range(2000)))
+            self.assertEqual(ctx.eval(f"Math.max({args})", filename=ROOT), 1999)
+        _, rows = self.read()
+        index = Index(self.path)
+        index.build()
+        call = next(r for r in rows if r["kind"] == "native" and r["name"] == "max")
+        i = call["index"]
+        last = next(r["index"] for r in rows[i:] if r["kind"] == "native_end")
+        self.assertGreater(last - i, 10)
+        for pos, (first, end) in enumerate([(i, i), (i + 2, last), (i - 1, last + 1)]):
+            path = self.directory / f"inside-{pos}.rbw"
+            index.extract(path, first=first, last=end)
+            self.assertEqual(list(Trace(path)), rows[first - 1:end])
+            direct = Analysis(index.trace(first=first, last=end))
+            standalone = Analysis(Trace(path))
+            self.assertEqual(list(direct.nodes.values()), list(standalone.nodes.values()))
+            if end == i:
+                self.assertEqual(standalone.nodes[i].opaque, "window result unavailable")
+                self.assertEqual(standalone.nodes[i].operand, "max")
+            if first > i:
+                self.assertEqual(len(standalone.nodes), 0)
+
+    def test_index_integrity_and_exclusive_output(self):
+        with self.record() as ctx:
+            ctx.eval("function f(x){return x+1} f(5)", filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        path = self.directory / "window.rbw"
+        index.extract(path, function="f")
+        old_index = index.index.read_bytes()
+        old_window = path.read_bytes()
+        link = self.directory / "alias"
+        link.symlink_to(path)
+        for out in (path, link, index.index, self.path):
+            with self.assertRaises(OSError):
+                index.extract(out, function="f")
+        with self.assertRaises(OSError):
+            index.build()
+        self.assertEqual(old_window, path.read_bytes())
+        self.assertEqual(old_index, index.index.read_bytes())
+        self.assertTrue(link.is_symlink())
+        for kwargs in ({"frame": 2, "first": 1}, {"start_op": 1}, {"first": 5, "last": 4},
+                       {"start_op": 10, "count": 10000}, {"task": 999999},
+                       {"function": "f", "occurrence": 2}, {}):
+            dest = self.directory / "failed"
+            with self.assertRaises(FormatError):
+                index.extract(dest, **kwargs)
+            self.assertFalse(dest.exists())
+        for offset in (0, len(old_window) // 2, -1):
+            window = bytearray(old_window)
+            window[offset] ^= 1
+            path.write_bytes(window)
+            with self.assertRaises(FormatError):
+                Trace(path).summary()
+        for offset in (0, 152, -1):
+            damaged = bytearray(old_index)
+            damaged[offset] ^= 1
+            index.index.write_bytes(damaged)
+            with self.assertRaises(FormatError):
+                index.windows()
+        index.index.write_bytes(old_index)
+        self.assertTrue(index.windows())
+        os.utime(self.path, (1000, 1000))
+        with self.assertRaisesRegex(FormatError, "stale index"):
+            index.trace().summary()
+        self.assertFalse(list(self.directory.glob("*.tmp-*")))
+
+    def test_window_cli(self):
+        with self.record() as ctx:
+            ctx.eval("function f(x){return x+1} f(7)", filename=ROOT)
+        output = self.directory / "small.rbw"
+
+        def run(command, *args, path=self.path):
+            data = subprocess.check_output([sys.executable, "-m", "ruyijs.bytecode",
+                                            command, path, *args], timeout=30)
+            return [json.loads(line) for line in data.splitlines()]
+
+        transient, = run("windows", "--function", "f")
+        self.assertFalse(self.path.with_suffix(".rbi").exists())
+        summary, = run("index")
+        self.assertEqual(summary["events"], Trace(self.path).summary()["events"])
+        windows, = run("windows", "--function", "f")
+        self.assertEqual(windows, transient)
+        call, = windows
+        args = ["--frame", str(call["frame"])]
+        info, = run("extract", *args, "-o", output)
+        self.assertEqual(info["ops"], call["ops"])
+        self.assertEqual(run("events", *args), run("events", path=output))
+        self.assertEqual(len(run("events", "--op", "Return", "--limit", "1", path=output)), 1)
+        self.assertEqual(run("hotspots", *args), run("hotspots", path=output))
+        self.assertEqual(run("taint", *args), run("taint", path=output))
+        self.assertEqual(run("slice", *args, "--fold"), run("slice", "--fold", path=output))
+        self.assertEqual(run("summary", path=output)[0]["window"], True)
+        for opts, msg in ((("--start-op", "1"), "--count"),
+                          (("--first", "3", "--last", "2"), "--last"),
+                          (("--occurrence", "2"), "requires"),
+                          (("--task", "1", "--first", "2"), "choose one")):
+            bad = subprocess.run([sys.executable, "-m", "ruyijs.bytecode", "summary",
+                                  self.directory / "missing.rbc", *opts],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn(msg, bad.stderr)
+            self.assertNotIn("Traceback", bad.stderr)
 
     def test_analysis_and_cli(self):
         with self.record() as ctx:

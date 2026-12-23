@@ -46,8 +46,8 @@ python -m ruyijs.bytecode slice "$OUT/demo.rbc" --fold
 python -m ruyijs.bytecode vault "$OUT/demo.rbc" "$OUT/vault"
 ```
 
-等待进程退出后再读文件。共享 Engine 要关闭整个 Engine。每次分析新建一个 `Trace`，
-迭代到文件末尾时才完成连贯性检查。下面从最后一次成功返回向前追踪。
+等待进程退出后再读文件。共享 Engine 要关闭整个 Engine。每次分析新建一个 `Trace`。
+迭代到文件末尾或调用 `trace.summary()` 后再读取源码、任务和脚本表。下面从最后一次成功返回向前追踪。
 
 ```python
 import os
@@ -68,6 +68,85 @@ for row in graph.slice(stop_at=args, fold=True):
 `events` 返回的文件内事件序号 `index`。省略 sink 时取最后成功返回的操作。
 并发录制建议显式选择 sink。可以用 `events --kind native`、`events --stream 1`
 或 `events --op Return` 查找。事件过滤保留原始序号。
+
+## 大文件与窗口
+
+离线核心使用 C++20，直接引用录制器的 [format.h](../native/bytecode/format.h)。
+Linux wheel 带有独立的 `_ruyibc.so`，离线命令无需启动 JS 进程。在源码树下可用
+`PYTHONPATH=python python3 -B -m ruyijs.bytecode --help` 查看命令。第一次读文件会调用
+`CXX`、`clang++` 或 `c++`，将库按源码内容缓存在 `${XDG_CACHE_HOME:-$HOME/.cache}/ruyijs-bytecode/`。
+也可设置 `RUYIJS_BYTECODE_LIBRARY` 指向同版本的本地编译产物。
+
+对同一录制反复查询时先建一次索引。接上面的 `demo.rbc`，从一次 `calc` 调用导出独立窗口。
+
+```bash
+RBC="$OUT/demo.rbc"
+python -m ruyijs.bytecode index "$RBC"
+python -m ruyijs.bytecode windows "$RBC" --function calc
+python -m ruyijs.bytecode hotspots "$RBC" --index "$OUT/demo.rbi" --limit 5
+python -m ruyijs.bytecode extract "$RBC" --function calc --occurrence 1 -o "$OUT/calc.rbw"
+python -m ruyijs.bytecode summary "$OUT/calc.rbw"
+python -m ruyijs.bytecode events "$OUT/calc.rbw" --op Return --limit 3
+python -m ruyijs.bytecode taint "$OUT/calc.rbw"
+python -m ruyijs.bytecode slice "$OUT/calc.rbw" --fold
+```
+
+下面是单流大文件的用法。将 `RBC` 设为实际路径。索引可以另存到私有目录，后续
+命令通过 `--index` 使用。查询会直接在原文件的选定范围上执行，导出步骤可选。
+
+```bash
+WORK=$(mktemp -d)
+IDX="$WORK/trace.rbi"
+python -m ruyijs.bytecode index "$RBC" -o "$IDX"
+python -m ruyijs.bytecode windows "$RBC" --index "$IDX" --tasks --limit 10
+python -m ruyijs.bytecode windows "$RBC" --index "$IDX" --min-ops 400000 --max-ops 500000
+python -m ruyijs.bytecode hotspots "$RBC" --index "$IDX" --start-op 1 --count 500000
+python -m ruyijs.bytecode extract "$RBC" --index "$IDX" --start-op 1 --count 500000 -o "$WORK/part.rbw"
+python -m ruyijs.bytecode taint "$WORK/part.rbw"
+python -m ruyijs.bytecode slice "$WORK/part.rbw" --fold > "$WORK/part.jsonl"
+```
+
+| 参数 | 选择范围 |
+| --- | --- |
+| `--stream S --frame F` | 一次调用，从 Enter 到 Leave，含子调用。帧和脚本编号只在流内唯一 |
+| `--task T` | Task 入口调用。可传 resume 编号或对应的 schedule 编号。使用 `windows --tasks` 查看有执行记录的入口 |
+| `--function NAME` 或 `--script ID` | 按完整可见函数名或脚本编号查调用。可与 `--task` 合用查任务内的嵌套函数。函数名摘要被截断时用脚本或帧编号 |
+| `--occurrence N` | 按 Enter 顺序从 1 计数，默认要求调用唯一。`windows` 本身按含子调用的 JSOp 总数降序列出，默认 20 项 |
+| `--first A --last B` | 原文件全局事件编号的闭区间，可省略一端。只取选定流的事件，保留交错流造成的编号空隙 |
+| `--start-op A --count N` | 流内第 A 条 JSOp 起的 N 条指令，从 1 计数，包含下一条 JSOp 之前的结果、返回和其他事件。越界报错 |
+
+多流的事件或指令范围要加 `--stream S`。调用、事件范围和指令范围三种方式互斥。
+`summary`、`events`、`hotspots`、`taint` 和 `slice` 均支持上述窗口参数。
+原有 `events --stream S` 仍可直接过滤原文件。单独执行 `summary` 和 `hotspots` 会做全量扫描，
+加 `--index` 可读取建索引时计算的全局结果。`events --limit` 限制输出行数，仍会校验所选范围。
+窗口查询未提供 `--index` 时优先使用同名 `.rbi`，缺失时在私有临时目录建一次索引并于退出时清理。
+
+**窗口边界会影响依赖。** `--sink` 和 `--input` 始终使用原事件编号，必须落在窗口内的 op 或 native 上。
+省略 sink 时取窗口中最后一次成功返回的指令。没有成功返回时，窗口取最后一个图节点。
+窗口外的栈或帧输入标为 `window input`，截断的结果可能标为 `window result unavailable`。
+堆读取、环境和原生调用仍按观测能力标注 `unknown`。若要沿函数实参追到调用方，请将范围扩大到父帧。
+
+```python
+from ruyijs.bytecode import Analysis, Index
+
+idx = Index(path)  # 复用上面建好的 demo.rbi，首次建立可调用 idx.build()
+call = idx.windows(function="calc", limit=1)[0]
+graph = Analysis(idx.trace(stream=call["stream"], frame=call["frame"]))
+print(len(graph.nodes), graph.taint()["sink"])
+for row in graph.slice(fold=True):
+    print(row)
+```
+
+图保留在 C++。Python 的 `graph.nodes` 是只读映射，按需转换节点。
+大窗口使用 `slice()` 迭代或将 CLI 输出重定向到文件。`list(Trace(...))` 仍会在 Python 中保留每一行。
+
+### 索引和导出格式
+
+- [RUYIDX v1](../native/bytecode/offline/index.h) 按流每 64 个块记录一次帧、原生调用栈和未结束的参数状态。索引还含块偏移、全局事件与流内指令计数、调用表、脚本定义、汇总和分支计数。调用表顺序写入文件，查询时分批读取。索引绑定原文件的设备、inode、长度、mtime、ctime 和头部。原文件更新或复制后应新建索引。
+- [RUYIWN v1](../native/bytecode/offline/window.h) 保存窗口入口状态、带原始编号的单流记录块、引用的脚本及祖先元数据。可独立搬移和分析。`summary` 的 `window: true` 表示仅校验了这段窗口。`blocks` 是当前文件或选定范围的块数，重新分块后可能不同。
+- 两种文件均带损坏检查，使用 0600 权限独占发布。不写入源码正文，仍可能含 URL、脚本字节码、名称或值摘要，需按原录制的敏感级别保管。完整 `vault` 和 `lineage` 请使用原始 `.rbc`。
+- 在 Linux 上用 `python ci/bytecode_benchmark.py "$RBC" --start-op 1 --count 500000 --repeat 3` 测量各 CLI 的时间、最大 RSS 和文件系统读入量。可改用 `--task` 或 `--frame`。脚本会校验直接分析与导出后分析结果一致，自动清理临时产物。首次编译耗时另计。
+- 加 `--cold-copy` 会在临时目录创建一份录制副本，在每次全量扫描前仅对副本调用 `POSIX_FADV_DONTNEED`。复制耗时另计，临时空间需能容纳副本、索引和窗口。结合 `input_blocks_512` 判断实际读入量。内核可能忽略建议，宿主机和磁盘仍可能缓存数据。Linux 大文件扫描会在后台提前请求至多约 32 MiB 的文件页，解码仍按文件顺序执行。
 
 ## 录制开关
 
@@ -128,7 +207,7 @@ Vault 记录实际观察到的来源与调度关系，无法推断任意字符�
 
 ## 二进制格式 RUYIBC v1
 
-[字段定义](../native/bytecode/format.h) 和 [解码器](../python/ruyijs/bytecode/reader.py)
+[字段定义](../native/bytecode/format.h) 和 [解码器](../native/bytecode/offline/decode.h)
 都按小端序实现。所有长度均以字节计，无 C++ 结构体间隙。
 
 | 结构 | Python struct 格式 | 内容 |
@@ -156,7 +235,7 @@ rope 只记长度。对象保留类名和可选编号，Symbol、BigInt 记录�
 
 ## 离线分析范围
 
-- `summary` 和 `events` 顺序解码。源码、脚本和任务表会随着录制增大而占用内存。
+- `summary` 和 `events` 顺序解码。CLI 计数和建索引时只校验源码块的长度与顺序。脚本、任务、热点和检查点表会随录制增大。
 - `hotspots` 按动态分支后继计数，至少两个不同目标，默认至少命中 3 次。以观测次数乘后继信息熵排序。高分是分发器候选，普通条件分支也可能上榜。
 - `taint` 和 `slice` 依据动态栈、帧槽、直接调用的实参和返回值回溯显式数据依赖。打开 `OBJECT_IDS` 可按对象编号和字段查找最近的写入，并关联闭包、`arguments` 和剩余参数。严格模式下形参与 `arguments` 分开记录。
 - 原生调用保留观察到的 JS 回调返回值及实参对象的一层可见字段写入作为可能依赖。动态名字解析、代理、展开调用、原生调用、未观察到的堆修改等保留 `unknown`。不推断未执行路径、隐式控制依赖或任意跨线程数据复制。
@@ -175,4 +254,4 @@ python3 -B ci/bytecode_sink_check.py
 
 单独构建只输出到指定构建目录。完整 Linux Actions 工作流另行构建普通和 JSONL 版本，
 检查三个目标的链接对象，显式设置 `RUYIJS_BUNDLE_BYTECODE` 将第三个文件打入 wheel，
-并在新建的虚拟环境中验证自动选壳和两套回归。离线分析器只依赖 Python 标准库。
+并在新建的虚拟环境中验证自动选壳和两套回归。离线库单独构建，Python 通过标准库 `ctypes` 调用。
