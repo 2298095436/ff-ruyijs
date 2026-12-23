@@ -49,6 +49,11 @@ bool Queue(const std::shared_ptr<Endpoint>& endpoint) {
   if (!fn) return false;
   JS::RootedObject task(s.cx, JS_GetFunctionObject(fn));
   js::SetFunctionNativeReserved(task, 0, JS::PrivateValue(&record));
+#ifdef RUYIJS_KEYPATH
+  // Deliver queues its successor before dispatch. Attribute that task to the
+  // sender of the next message, independently of who posted the last one.
+  keypath::Scope sender(endpoint->pending.front()->sender);
+#endif
   if (!s.task(s.taskContext, task)) return false;
   endpoint->scheduled = true;
   return true;

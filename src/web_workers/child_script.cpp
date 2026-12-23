@@ -10,11 +10,17 @@ bool Child::EvaluateStartup(std::string_view frame, const ChildStartup& startup)
   std::string url;
   std::u16string name;
   std::string_view source, environment;
+#ifdef RUYIJS_KEYPATH
+  auto parent = TakeWorkerParent(frame);
+#endif
   if (!DecodeStartup(frame, &url, &name, &source, &environment)) return WebKit::Fail(cx_, "Invalid Worker startup frame");
   url_ = url;
   name_ = JS_NewUCStringCopyN(cx_, name.data(), name.size());
   if (!name_) return false;
   if (startup.prepare && !startup.prepare(startup.context, url, environment)) return false;
+#ifdef RUYIJS_KEYPATH
+  keypath::Scope workerScope(parent, "worker");
+#endif
   // A network script (not a Blob URL) is fetched here, in the Worker; a failed
   // fetch is the creator's plain `error` event, like a script that fails to compile.
   std::string fetched;
@@ -40,6 +46,9 @@ bool Child::EvaluateStartup(std::string_view frame, const ChildStartup& startup)
     // A service worker reports evaluation failures apart from load failures ('\x1d').
     return pipe_.Queue(std::string(1, service() ? '\x1d' : '\x04'));
   }
+#ifdef RUYIJS_KEYPATH
+  keypath::Scope startupScope(keypath::Script(script, url, keypath::Current()));
+#endif
   if (!JS_ExecuteScript(cx_, script)) {
     CaptureOperationFailure(cx_);
     // A service worker whose script throws during evaluation never installs.

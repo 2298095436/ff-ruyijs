@@ -9,6 +9,7 @@ from provenance import write_if_changed
 # OpenSSL WebCrypto and the codec/composition on Firefox's Skia
 # (web_geometry/font_posix.cpp and the rest; tools/build_linux.py).
 LINUX_ONLY = frozenset({
+    "runtime/keypath.cpp", "runtime/keypath_config.cpp", "runtime/keypath_sink.cpp",
     "web_crypto/openssl_backend.cpp",
     "web_geometry/font_posix.cpp", "web_geometry/svg_path_posix.cpp",
     "web_media/image_codec_native.cpp", "web_media/image_composition_posix.cpp",

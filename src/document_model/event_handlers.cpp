@@ -180,6 +180,19 @@ bool WriteEventHandler(State& state, JS::HandleObject wrapper, const char* name,
   // An uncompiled content attribute (a string) is an active handler too.
   const bool was = previous.isObject() || previous.isString();
   const bool now = value.isObject() || value.isString();
+#ifdef RUYIJS_KEYPATH
+  JSObject* callback = value.isObject() ? &value.toObject() : nullptr;
+  keypath::Scope assign(keypath::CallbackParent(callback));
+  if (was && now && keypath::Enabled()) {
+    // The invoker was cached by Listen on first registration.
+    JS::RootedObject invokers(cx, state.handlerInvokers);
+    JS::RootedValue invoker(cx);
+    JS::AutoSaveExceptionState saved(cx);
+    if (JS_GetElement(cx, invokers, uint32_t(id), &invoker) && invoker.isObject())
+      interaction::RebindHandler(cx, wrapper, &invoker.toObject(), value.isObject() ? &value.toObject() : nullptr);
+    JS_ClearPendingException(cx);
+  }
+#endif
   if (!was && now && !Listen(state, wrapper, id, true)) return false;
   if (was && !now && !Listen(state, wrapper, id, false)) return false;
   return JS_SetProperty(cx, store, name, value);

@@ -1,5 +1,8 @@
 #pragma once
 #include "resource_network/async_http.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "resource_network/http_exchange.h"
 #include "resource_network/necko_http.h"
 #include <condition_variable>
@@ -12,6 +15,9 @@ struct AsyncHttpSource {
   Model* model = nullptr;
 };
 struct AsyncHttp::Outcome {
+#ifdef RUYIJS_KEYPATH
+  keypath::Link request;
+#endif
   uint64_t id = 0;
   bool transport = false;
   AsyncHttpResult result;
@@ -55,6 +61,9 @@ struct AsyncHttp::Inbox {
   }
 };
 struct AsyncHttp::Job {
+#ifdef RUYIJS_KEYPATH
+  keypath::Link parent = keypath::Schedule("http");
+#endif
   std::shared_ptr<AsyncHttpSource> source;
   std::shared_ptr<Outcome> outcome;
   std::string initiator;

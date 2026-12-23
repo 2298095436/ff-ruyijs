@@ -1,6 +1,9 @@
 #ifndef RUYIJS_WEB_MESSAGING_STATE_H
 #define RUYIJS_WEB_MESSAGING_STATE_H
 #include "web_messaging/realm.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "runtime/web_kit.h"
 #include "js/StructuredClone.h"
 #include <deque>
@@ -76,6 +79,9 @@ extern const JSStructuredCloneCallbacks cloneCallbacks;
 struct Message {
   explicit Message(JSContext* cx)
       : ports(cx), buffer(JS::StructuredCloneScope::SameProcess, &cloneCallbacks, this) {}
+#ifdef RUYIJS_KEYPATH
+  keypath::Link sender = keypath::Current();
+#endif
   bool error = false;
   Endpoint* excluded = nullptr;
   Endpoint* recipient = nullptr;

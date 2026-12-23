@@ -19,6 +19,9 @@ bool AsyncHttp::Run() {
       continue;
     }
     std::unique_ptr<Job> finished = std::move(found->second);
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope completionScope(finished->parent, "http", outcome->request);
+#endif
     jobs_.erase(found);
     auto result = std::move(outcome->result);
     if (result.outcome == AsyncHttpOutcome::Http) {

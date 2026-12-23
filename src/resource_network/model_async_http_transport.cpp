@@ -1,4 +1,7 @@
 #include "resource_network/async_http_internal.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath_sink.h"
+#endif
 #include "runtime/transport_partition.h"
 #include "resource_network/necko_http.h"
 #include <new>
@@ -33,10 +36,16 @@ void AsyncHttp::Launch(uint64_t id) noexcept {
     // Captures are copied while still on the original owning thread.
     // The transport thread leases helpers of the owning session's partition.
     auto task = [inbox = inbox_, outcome = job.outcome, method = exchange.method(),
+#ifdef RUYIJS_KEYPATH
+                 parent = job.parent, pin = keypath::KeepAlive(),
+#endif
                  url = exchange.url(), headers = exchange.headers(), body = exchange.body(),
                  remaining = exchange.remaining(), partition = CurrentPartition(),
                  cancel = job.cancel]() noexcept {
       PartitionScope scope(partition);
+#ifdef RUYIJS_KEYPATH
+      keypath::Scope transportScope(parent);
+#endif
       outcome->transport = true;
       outcome->result = {};
       try {
@@ -45,6 +54,9 @@ void AsyncHttp::Launch(uint64_t id) noexcept {
       } catch (const std::bad_alloc&) {
         outcome->result.outcome = AsyncHttpOutcome::OutOfMemory;
       } catch (...) { outcome->result.outcome = AsyncHttpOutcome::LaunchFailure; }
+#ifdef RUYIJS_KEYPATH
+      outcome->request = keypath::LastSend();
+#endif
       inbox->Push(outcome);
     };
     std::thread transport(std::move(task));

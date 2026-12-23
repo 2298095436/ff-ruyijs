@@ -1,4 +1,7 @@
 #include "interaction/internal.h"
+#ifdef RUYIJS_KEYPATH
+#include <optional>
+#endif
 #include <cmath>
 #include "interaction/close_watcher.h"
 #include "runtime/exception_capture.h"
@@ -22,9 +25,20 @@ void State::invoke(std::shared_ptr<Listener> listener, domain::DomEvent& value, 
   JS::RootedValue argument(cx, JS::ObjectValue(*entry->object));
   JS::RootedValue result(cx);
   bool ok = true;
+#ifdef RUYIJS_KEYPATH
+  std::optional<keypath::Scope> handler;
+#endif
   if (!JS::IsCallable(callback)) {
     receiver.setObject(*callback);
     ok = JS_GetProperty(cx, callback, "handleEvent", &function);
+#ifdef RUYIJS_KEYPATH
+    // A getter can return a different handleEvent for each dispatch. Do
+    // not inspect it at registration or read the property a second time.
+    if (ok && !listener->registration && function.isObject()) {
+      if (auto link = keypath::Schedule("event", &function.toObject()))
+        handler.emplace(link, "event");
+    }
+#endif
   }
   const JS::Value* previous = currentEvent;
   currentEvent = argument.address();

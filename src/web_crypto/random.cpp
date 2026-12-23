@@ -1,4 +1,7 @@
 #include "web_crypto/subtle.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "web_crypto/random_replay.h"
 #include "document_model/exception.h"
 #include "runtime/web_kit.h"
@@ -26,6 +29,9 @@ bool IntegerView(JS::HandleObject view) {
   }
 }
 bool RandomValues(JSContext* cx, const JS::CallArgs& args, JS::HandleObject receiver) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Boundary("random", "crypto.getRandomValues");
+#endif
   JS::RootedObject view(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
   if (!view || !JS_IsArrayBufferViewObject(view))
     return CryptoTypeError(cx, "crypto.getRandomValues requires an ArrayBuffer view");
@@ -59,6 +65,9 @@ bool RandomValues(JSContext* cx, const JS::CallArgs& args, JS::HandleObject rece
   return true;
 }
 bool RandomUuid(JSContext* cx, const JS::CallArgs& args, JS::HandleObject receiver) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Boundary("random", "crypto.randomUUID");
+#endif
   uint8_t bytes[16];
   JS::RootedObject recorded(cx);
   bool replay=false;

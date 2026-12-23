@@ -1,4 +1,7 @@
 #include "resource_network/necko_http.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "resource_network/http_error_capture.h"
 #include "resource_network/necko_helper.h"
 #include "resource_network/necko_wire.h"
@@ -225,6 +228,9 @@ bool NeckoHttp(const std::string& method, const std::string& url, const HeaderPa
     }
     HttpResult candidate;
     bool framed = false;
+#ifdef RUYIJS_KEYPATH
+    keypath::Send(method, url);
+#endif
     const bool written = WriteNeckoRequest(session->input, method, url, headers, body, deadline);
     const bool read = written && ReadNeckoResponse(session->output, &candidate, deadline, &framed);
     if (cancel) cancel->Detach();

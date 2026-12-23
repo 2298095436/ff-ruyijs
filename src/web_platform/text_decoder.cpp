@@ -1,6 +1,9 @@
 // The one TextDecoder class owns an opaque Firefox codec handle. Options and
 // canonical label retain their existing slots; the codec owns all stream state.
 #include "web_platform/state.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "web_platform/text_codec.h"
 #include "web_platform/text_decoder_input.h"
 #include "runtime/web_kit.h"
@@ -23,6 +26,9 @@ const JSClass kTextDecoderClass = {
     "TextDecoder", JSCLASS_HAS_RESERVED_SLOTS(kDecoderSlotCount), &kDecoderOps};
 
 bool Decode(JSContext* cx, unsigned argc, JS::Value* vp) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Boundary("decode", "TextDecoder.decode");
+#endif
   auto args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject self(cx), input(cx), options(cx);
   if (!WebKit::Check(cx, args.thisv(), &kTextDecoderClass, &self,

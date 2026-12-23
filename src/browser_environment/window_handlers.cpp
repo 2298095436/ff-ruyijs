@@ -63,6 +63,11 @@ bool Set(JSContext* cx, unsigned argc, JS::Value* vp) {
       callback.setObject(*function);
     }
     if (old.isObject() && next.isNull() && !Listen(cx, store, *owner, index, callback, false)) return false;
+#ifdef RUYIJS_KEYPATH
+    keypath::Scope assign(next.isObject() ? keypath::CallbackParent(&next.toObject()) : keypath::Link{});
+    if (old.isObject() && next.isObject())
+      interaction::RebindHandler(cx, owner->page, &callback.toObject(), &next.toObject());
+#endif
     if (old.isNull() && next.isObject() && !Listen(cx, store, *owner, index, callback, true)) return false;
     if (!JS_SetElement(cx, values, index, next)) return false;
   }

@@ -3,6 +3,9 @@
 // Uint8Array. Both funnel into the domain codec, so the byte limit and the
 // unpaired-surrogate rule have exactly one implementation.
 #include "web_platform/state.h"
+#ifdef RUYIJS_KEYPATH
+#include "runtime/keypath.h"
+#endif
 #include "web_platform/text_codec.h"
 
 #include "runtime/native_constructor_trace.h"
@@ -45,6 +48,9 @@ bool TextEncoderConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
 }
 
 bool Encode(JSContext* cx, unsigned argc, JS::Value* vp) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Boundary("encode", "TextEncoder.encode");
+#endif
   auto args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject self(cx);
   if (!WebKit::Check(cx, args.thisv(), &kTextEncoderClass, &self,
@@ -73,6 +79,9 @@ bool Encode(JSContext* cx, unsigned argc, JS::Value* vp) {
 }
 
 bool EncodeInto(JSContext* cx, unsigned argc, JS::Value* vp) {
+#ifdef RUYIJS_KEYPATH
+  keypath::Boundary("encode", "TextEncoder.encodeInto");
+#endif
   auto args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject self(cx);
   if (!WebKit::Check(cx, args.thisv(), &kTextEncoderClass, &self,

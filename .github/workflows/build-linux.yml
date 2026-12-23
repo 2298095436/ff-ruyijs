@@ -133,7 +133,7 @@ jobs:
           path: obj/js-linux
           key: ${{ steps.donor.outputs.cache-primary-key }}
 
-      - name: Build dist/js and libruyijs_client.so
+      - name: Build dist/js, dist/js-keypath and libruyijs_client.so
         run: ci/linux/build.sh shell
 
       - name: Upload compiled native runtime
@@ -142,6 +142,7 @@ jobs:
           name: ruyijs-linux-native
           path: |
             dist/js
+            dist/js-keypath
             dist/libruyijs_client.so
           if-no-files-found: error
           retention-days: 14
@@ -173,7 +174,17 @@ jobs:
         run: ci/linux/build.sh wheel
 
       - name: Test the installed wheel
+        timeout-minutes: 20
         run: ci/linux/build.sh test
+
+      - name: Upload synthetic trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keypath-loopback-linux
+          path: ${{ runner.temp }}/keypath-loopback/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload form compatibility evidence
         if: always()

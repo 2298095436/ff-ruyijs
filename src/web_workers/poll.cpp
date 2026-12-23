@@ -30,6 +30,10 @@ void State::Prune() {
 }
 bool State::Schedule(double delay) {
   if (scheduled || (active.empty() && services.empty() && sharedWorkers.empty()) || !task) return true;
+#ifdef RUYIJS_KEYPATH
+  // The shared poll task has no script owner. Actual messages carry the link.
+  keypath::Scope polling({});
+#endif
   if (!task(taskContext, pollTask, delay)) return false;
   scheduled = true; return true;
 }
@@ -79,6 +83,10 @@ bool Poll(JSContext* cx, unsigned argc, JS::Value* vp) {
   }
   bool ok = true;
   if (target) {
+#ifdef RUYIJS_KEYPATH
+    auto service = UnwrapService(frame);
+    keypath::Scope delivery(service ? service : TakeMessage(frame), service ? nullptr : "worker.message");
+#endif
     JS::RootedValue data(cx);
     if (!frame.empty() && frame[0] == kServiceRequest) {
       auto* record = Record(target);

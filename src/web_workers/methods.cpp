@@ -40,6 +40,9 @@ bool WorkerPostMessage(JSContext* cx, unsigned argc, JS::Value* vp) {
     if (!EncodeMessage(cx, exception, args[0], args.get(1), &frame, &bridged)) return false;
     record->AddPorts(bridged);
   }
+#ifdef RUYIJS_KEYPATH
+  if (!record->terminated) TraceMessage(frame, record->process.queuedBytes());
+#endif
   if (!record->terminated && !record->process.Queue(std::move(frame))) {
     if (record->process.Running()) return WebKit::Fail(cx, "Worker message queue is full");
     record->Stop(); record->owner->Prune();
