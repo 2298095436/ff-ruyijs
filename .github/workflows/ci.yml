@@ -29,6 +29,21 @@ jobs:
       - name: Bytecode recorder limits and concurrency
         timeout-minutes: 3
         run: timeout -k 5s 120s python ci/bytecode_sink_check.py
+      - name: Build the standalone bytecode reader
+        run: |
+          PYTHONPATH=python python - <<'PY'
+          from pathlib import Path
+          from ruyijs.bytecode._build import compile_library, LIBRARY
+          compile_library(Path.cwd(), Path(LIBRARY), wheel=True)
+          PY
+      - name: Upload standalone reader for offline regression tests
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bytecode-offline-linux
+          path: _ruyibc.so
+          if-no-files-found: error
+          retention-days: 7
       - name: pyflakes
         run: |
           python -m pip install --quiet pyflakes
