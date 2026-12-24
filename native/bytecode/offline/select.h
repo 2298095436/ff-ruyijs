@@ -131,6 +131,8 @@ struct WindowReferences {
 inline void Index::recoverArguments(File& file, Trace& t, Stream& s, uint32_t priorId) {
   std::set<uint32_t> parents;
   for (auto& n : s.natives) parents.insert(n.frame);
+  for (auto& f : s.frames)
+    if (f.pc != noPc && s.dict[f.entry->code[f.pc]].name == "SpreadCall") parents.insert(f.id);
   std::map<uint32_t, Frame*> targets;
   for (auto& f : s.frames)
     if (f.id <= priorId && f.caller && (parents.contains(f.caller) || h_.version == 1))

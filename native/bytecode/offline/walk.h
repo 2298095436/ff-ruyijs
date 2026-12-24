@@ -42,20 +42,21 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
     if ((walk.flags[writer] & Walk::Input) || writer == walk.root ||
         !seen.emplace(writer, begin, end).second) continue;
     auto& t = transfers_.at(writer);
-    auto offset = accesses_.at(writer).offset;
+    auto& dst = accesses_.at(writer);
+    auto offset = dst.offset;
     if (begin < offset || end <= begin) continue;
-    auto first = t.offset + (begin - offset) / t.toWidth * t.fromWidth;
-    auto last = t.offset + ((end - 1 - offset) / t.toWidth + 1) * t.fromWidth;
     if (t.source) allocation(nodes_[writer].stream, t.source);
     auto& refs = select(writer);
-    auto it = std::lower_bound(t.ranges.begin(), t.ranges.end(), first,
-        [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
-    for (; it != t.ranges.end() && it->first < last; ++it) {
-      auto r = it->writer;
-      refs.push_back(r);
-      if (t.source && transfers_.contains(r))
-        pending.push_back({std::max(first, it->first), std::min(last, it->last), r});
-    }
+    t.project(begin - offset, end - offset, dst.bytes, [&](uint64_t first, uint64_t last) {
+      auto it = std::lower_bound(t.ranges.begin(), t.ranges.end(), first,
+          [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
+      for (; it != t.ranges.end() && it->first < last; ++it) {
+        auto r = it->writer;
+        refs.push_back(r);
+        if (t.source && transfers_.contains(r))
+          pending.push_back({std::max(first, it->first), std::min(last, it->last), r});
+      }
+    });
   }
   for (auto& [ref, selected] : walk.selected) {
     std::unordered_set<Ref> keep(selected.begin(), selected.end());

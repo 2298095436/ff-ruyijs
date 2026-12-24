@@ -7,7 +7,7 @@ namespace ruyijs::bytecode::offline {
 inline bool arrayMethod(const Boundary& call) {
   return className(call.receiver) == "Array" &&
          (call.is("push") || call.is("pop") || call.is("shift") || call.is("unshift") ||
-          call.is("join"));
+          call.is("join") || call.is("reverse"));
 }
 
 // JSON.stringify uses a replacer array as a property list at every object
@@ -103,6 +103,13 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     return true;
   }
   if (fields.length == unknownLength) return false;
+  if (call.is("reverse")) {
+    if (identity(e.inputs) != id) return false;
+    fields.shift(0, true);
+    summarized(call, "Array.reverse", Edges(&call.thisArg, 1),
+               fields.own ? Unknown::None : Unknown::NativeGap);
+    return true;
+  }
   auto key = numericKey(call.is("shift") || !fields.length ? 0 : fields.length - 1);
   auto ref = fields.get(key);
   auto child = fields.child(key);
@@ -124,7 +131,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
 inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   if (array(e, flow, call)) return true;
   if (auto id = identity(call.receiver); id && className(call.receiver) == "Array" &&
-      (arrayMethod(call) || call.is("reverse") || call.is("sort") || call.is("splice") ||
+      (arrayMethod(call) || call.is("sort") || call.is("splice") ||
        call.is("fill") || call.is("copyWithin"))) {
     if (!call.is("join")) flow.properties[id] = {};
     return false;
@@ -211,7 +218,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       if (!oneOf(className(src), {"Object", "Array"}) || it == flow.properties.end() ||
           !it->second.own) {
         target = {};
-        if (view) possibleWrite(flow, call, accesses_[call.node], targetId);
+        if (view) possibleWrite(flow, call, targetId);
         return false;
       }
       it->second.each([&](const string& key, Ref writer, uint64_t child) {
@@ -449,7 +456,10 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
     auto inputs = f.partialCall.empty() ? deps(n) : Edges(f.partialCall);
     scratch_.assign(inputs.begin(), inputs.end());
     auto& op = e.stream->dict[e.frame->entry->code[n.pc]];
-    if (f.natives.empty() && f.called.empty() && callOp(op.name) &&
+    if (f.natives.empty() && f.called.empty() && op.name == "SpreadCall" &&
+        flow.spreadArgs(f, call.argc, call.thisArg, call.args, call.expanded)) {
+      call.positional = true;
+    } else if (f.natives.empty() && f.called.empty() && callOp(op.name) &&
         inputs.size() == size_t(call.argc) + op.extra) {
       call.positional = true;
       call.thisArg = inputs[1];
@@ -504,7 +514,7 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
           ((elementWidth(type) && (call.is("reverse") || call.is("sort") || call.is("fill") ||
                                    call.is("set") || call.is("copyWithin"))) ||
            (type == "DataView" && dataWidth(call, true)))) {
-        possibleWrite(flow, call, accesses_[ref]);
+        possibleWrite(flow, call, identity(call.receiver));
       }
       extend(ref, call.inputs.writes);
       if (!e.record.flags) node.unknown = Unknown::NativeException;

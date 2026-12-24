@@ -191,14 +191,14 @@ class Fields {
     }
     length = n;
   }
-  void shift(int64_t offset) {
+  void shift(int64_t offset, bool reverse = false) {
     Fields after;
     after.own = own;
     if (length != unknownLength) after.length = length + offset;
     each([&](auto& key, Ref ref, uint64_t child) {
       auto i = indexKey(key);
       if (i != unknownLength && int64_t(i) + offset < 0) return;
-      auto dest = i == unknownLength ? key : numericKey(i + offset);
+      auto dest = i == unknownLength ? key : numericKey(reverse ? length - 1 - i : i + offset);
       after.put(dest, ref, child);
       if (!enumerable(key)) after.enumerable(dest, false);
       if (!writable(key)) after.writable(dest, false);
@@ -254,8 +254,10 @@ struct Mutation {
 
 struct Activation {
   Ref last = 0, result = 0, receiver = 0;
-  bool direct = false, checkpoint = false, forwarded = false;
+  bool direct = false, checkpoint = false, forwarded = false, spread = false;
   bool argumentsModified = false;
+  uint64_t spreadArray = 0;
+  Ref spreadReceiver = 0;
   Unknown gap = Unknown::Frame;
   uint32_t argc = 0;
   Ref asyncWriter = 0;
@@ -280,6 +282,25 @@ struct Flow {
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
+  bool spreadArgs(const Activation& caller, uint32_t argc, Ref& receiver,
+                  Refs& args, ExpandedArguments& expanded) const {
+    auto it = properties.find(caller.spreadArray);
+    if (it == properties.end() || !it->second.own || it->second.length != argc ||
+        argc > (1u << 20)) return false;
+    for (uint32_t i = 0; i < argc; ++i) {
+      auto key = numericKey(i);
+      auto writer = it->second.get(key);
+      if (!writer) {
+        args.clear();
+        expanded = {};
+        return false;
+      }
+      args.push_back(writer);
+      if (auto range = it->second.argument(key)) expanded.set(i, *range);
+    }
+    receiver = caller.spreadReceiver;
+    return true;
+  }
   template<class ReadView>
   bool collect(Observations& inputs, uint64_t id, bool arrayOnly,
                const PropertyList* filter, ReadView readView) const {
@@ -458,6 +479,7 @@ class Graph : public All {
   }
   void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
   bool binary(const Event&, Flow&, Boundary&);
+  void possibleWrite(Flow&, Boundary&, uint64_t);
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
   bool argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
@@ -510,7 +532,7 @@ class Graph : public All {
     auto prior = [&](Ref r) { return available(r) && nodes_[r].index < start; };
     for (size_t i = entering ? frames.size()-1 : 0; i < frames.size(); ++i) {
       auto& f = frames[i];
-      if (!f.forwarded) continue;
+      if (!f.forwarded && !f.spread) continue;
       auto id = s.frames[i].id;
       if (prior(f.receiver)) s.cutArguments[id].push_back(receiverSlot);
       for (size_t k = 0; k < f.args.size(); ++k)

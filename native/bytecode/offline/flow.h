@@ -29,7 +29,16 @@ inline void Graph::enter(const Event& e, Flow& flow) {
     applyCut(child, *e.stream, e.frame->id);
     return;
   }
-  if (!(e.record.flags & 4) || !caller.called.empty()) return;
+  if (!caller.called.empty()) return;
+  if (caller.spreadArray && (trace_.header.options & Natives) &&
+      flow.spreadArgs(caller, argc, child.receiver, child.args, child.expanded)) {
+    child.spread = child.direct = true;
+    return;
+  }
+  if (!(e.record.flags & 4)) {
+    applyCut(child, *e.stream, e.frame->id);
+    return;
+  }
   if (!caller.last) {
     if (caller.checkpoint) child.gap = Unknown::WindowInput;
     return;
@@ -61,7 +70,10 @@ inline void Graph::leave(const Event& e, Flow& flow) {
         // Direct callees already connect their used arguments to producers.
         if (f.direct && caller.called.empty() && oneOf(op, {"Return", "RetRval"})) {
           if (f.forwarded) caller.natives.back().forwarded = true;
-          else nodes_[caller.last].count = 0;
+          else {
+            nodes_[caller.last].count = 0;
+            if (f.spread) nodes_[caller.last].unknown = Unknown::None;
+          }
         }
         caller.observeReturn(f.last);
       }
@@ -159,6 +171,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     unknown = Unknown::Stack;
   auto& mutation = f.mutation;
   mutation.kind = Mutation::None;
+  f.spreadArray = 0;
   if (oneOf(op, {"GetLocal", "GetArg", "GetFrameArg", "RetRval", "GetRval"})) {
     Ref producer = 0;
     ArgumentRange expanded;
@@ -200,8 +213,13 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       Cursor cur(e.inputs);
       value(cur);
       value(cur);
+      auto array = value(cur);
+      if (op == "SpreadCall" && className(array) == "Array") {
+        f.spreadArray = identity(array);
+        f.spreadReceiver = inputs[1];
+      }
       Observations writes;
-      flow.observe(writes, value(cur));
+      flow.observe(writes, array);
       inputs.insert(inputs.end(), writes.writes.begin(), writes.writes.end());
     }
     unknown = Unknown::Spread;
@@ -317,7 +335,9 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       if (op.starts_with("Init") && !inputs.empty()) {
         // Initializers keep the receiver, not the latest property writer.
         stack.push_back(inputs[0]);
-        if (op == "InitElemInc") stack.push_back(f.last);
+        // The post-incremented index depends on the original index, never
+        // on the value just stored into the previous spread element.
+        if (op == "InitElemInc") stack.push_back(inputs.size() > 1 ? inputs[1] : 0);
         return;
       }
     }

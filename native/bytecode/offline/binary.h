@@ -64,13 +64,15 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return true;
   };
   auto read = [&](const View& from, uint64_t offset, uint64_t size) {
-    if (size == unknownLength || !from.covers(offset, size)) return false;
-    return memory.stores[from.store].read(from.offset + offset, size, refs);
+    if (size == unknownLength) size = maxBytes - from.offset;
+    if (!from.covers(offset, size)) return false;
+    observedStores_[ref].push_back(from.store);
+    return readBytes(flow, ref, from, offset, size, refs);
   };
   auto copyFrom = [&](const View& from, uint64_t start, uint64_t size, unsigned targetWidth) {
     if (size == unknownLength || !from.covers(start, size)) return false;
     auto& copy = transfers_[ref];
-    copy.context = refs.size();
+    copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.source = from.store;
     copy.offset = from.offset + start;
     // Equal-width byte copies preserve byte positions. For conversions,
@@ -88,7 +90,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   auto copyArray = [&](const Fields& fields, unsigned targetWidth) {
     if (fields.length == unknownLength) return false;
     auto& copy = transfers_[ref];
-    copy.context = refs.size();
+    copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.toWidth = targetWidth;
     fields.each([&](auto& key, Ref writer, uint64_t) {
       auto i = indexKey(key);
@@ -235,6 +237,14 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     access(ref, "read_range", receiver, *view, 0, view->bytes);
     return finish("TypedArray.join", readBytes(flow, ref, *view, 0, view->bytes, refs));
   }
+  if (view && id == receiver && elementWidth(owner) && call.is("reverse") &&
+      view->bytes != unknownLength && call.positional) {
+    refs.resize(1);
+    bool known = copyFrom(*view, 0, view->bytes, view->width);
+    transfers_.at(ref).reverseWidth = view->width;
+    write(*view, 0, view->bytes);
+    return finish("TypedArray.reverse", known);
+  }
   if (view && elementWidth(owner) && call.is("set")) {
     auto at = optionalIndex(call.argument(1), 0);
     uint64_t length = unknownLength;
@@ -282,14 +292,14 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   return false;
 }
 
-inline void possibleWrite(Flow& flow, Boundary& call, Access& a, uint64_t id = 0) {
-  if (!id) id = identity(call.receiver);
+inline void Graph::possibleWrite(Flow& flow, Boundary& call, uint64_t id) {
   auto& v = flow.memory.views.at(id);
   auto& store = flow.memory.stores[v.store];
   auto size = v.bytes == unknownLength ? maxBytes - v.offset : v.bytes;
-  store.read(v.offset, size, call.inputs.writes);
+  observedStores_[call.node].push_back(v.store);
+  readBytes(flow, call.node, v, 0, size, call.inputs.writes);
   store.write(v.offset, size, call.node);
-  a = {"possible_write", id, v.store, v.offset, v.bytes};
+  access(call.node, "possible_write", id, v, 0, v.bytes);
 }
 
 }  // namespace ruyijs::bytecode::offline

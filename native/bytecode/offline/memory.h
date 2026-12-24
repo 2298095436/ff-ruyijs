@@ -60,11 +60,6 @@ class Storage {
     } while (true);
     return known;
   }
-  bool read(uint64_t start, uint64_t count, std::vector<uint32_t>& refs) const {
-    return ranges(start, count, [&](uint64_t, uint64_t, uint32_t ref) {
-      if (refs.empty() || refs.back() != ref) refs.push_back(ref);
-    });
-  }
 };
 
 struct ByteSource {
@@ -78,7 +73,32 @@ struct Transfer {
   size_t context = 0;
   uint64_t source = 0, offset = 0;
   unsigned fromWidth = 1, toWidth = 1;
+  unsigned reverseWidth = 0;
   std::vector<ByteSource> ranges;
+
+  // A reversed run preserves the order of bytes within each element.
+  // At most two partial elements surround one aligned interior interval.
+  template<class Visit>
+  void project(uint64_t begin, uint64_t end, uint64_t size, Visit visit) const {
+    if (!reverseWidth) {
+      visit(offset + begin / toWidth * fromWidth,
+            offset + ((end - 1) / toWidth + 1) * fromWidth);
+      return;
+    }
+    auto partial = [&](uint64_t at, uint64_t n) {
+      auto first = offset + size - (at / reverseWidth + 1) * reverseWidth + at % reverseWidth;
+      visit(first, first + n);
+    };
+    if (auto rem = begin % reverseWidth) {
+      auto count = std::min(end - begin, reverseWidth - rem);
+      partial(begin, count);
+      begin += count;
+    }
+    if (begin == end) return;
+    auto aligned = end - end % reverseWidth;
+    if (begin < aligned) visit(offset + size - aligned, offset + size - begin);
+    if (aligned < end) partial(aligned, end - aligned);
+  }
 };
 
 struct Memory {
