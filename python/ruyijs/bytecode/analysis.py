@@ -30,6 +30,7 @@ class Instruction:
     values: tuple = ()
     opaque: str = ""
     constant: bool = False
+    summary: str = ""
 
     def ir(self):
         row = {"id": self.index, "stream": self.stream, "frame": self.frame, "script": self.script,
@@ -40,6 +41,8 @@ class Instruction:
             row["constant"] = self.values[0]
         if self.opaque:
             row["unknown"] = self.opaque
+        if self.summary:
+            row["summary"] = self.summary
         return row
 
 
@@ -52,7 +55,7 @@ def _ir(row):
 def _instruction(row):
     return Instruction(row["id"], row["stream"], row["frame"], row["script"], row["pc"],
                        row["op"], tuple(row["inputs"]), row.get("operand"), tuple(row["outputs"]),
-                       row.get("unknown", ""), "constant" in row)
+                       row.get("unknown", ""), "constant" in row, row.get("summary", ""))
 
 
 class _Nodes(Mapping):

@@ -9,6 +9,130 @@ inline bool callOp(string_view op) {
                     "New", "NewContent", "SuperCall"});
 }
 
+inline bool arrayMethod(const Boundary& call) {
+  return className(call.receiver) == "Array" &&
+         (call.is("push") || call.is("pop") || call.is("shift") || call.is("unshift") ||
+          call.is("join"));
+}
+
+inline void Graph::summarized(Boundary& call, string_view name, Edges refs, Unknown gap) {
+  auto& node = nodes_[call.node];
+  summaries_[call.node] = name;
+  node.unknown = gap;
+  node.count = 0;
+  // 'refs' is owned by the caller, not the graph's growable edge pool.
+  require(refs.size() <= UINT32_MAX - edges_.size(), "too many graph edges");
+  node.first = uint32_t(edges_.size());
+  for (auto ref : refs) {
+    if (available(ref)) edges_.push_back(ref);
+    else node.unknown = ref == outside ? Unknown::WindowInput : Unknown::NativeGap;
+  }
+  node.count = uint32_t(edges_.size() - node.first);
+}
+
+inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
+  auto id = identity(call.receiver);
+  if (!id || !arrayMethod(call) || !call.positional) return false;
+  auto& fields = flow.properties[id];
+  if (!call.calls.empty()) {
+    if (!call.is("join")) fields = {};
+    return false;
+  }
+  if (call.is("push") || call.is("unshift")) {
+    auto end = natural(e.inputs);
+    if (end > UINT32_MAX || end < call.argc) return false;
+    if (fields.length != unknownLength && fields.length != end - call.argc) fields = {};
+    if (call.is("unshift") && call.argc) fields.shift(call.argc);
+    fields.length = end;
+    auto start = call.is("push") ? end - call.argc : 0;
+    Cursor cur(call.actuals);
+    for (size_t i = 0; i < call.argc; ++i) {
+      auto key = numericKey(start + i);
+      auto child = identity(value(cur));
+      if (available(call.args[i]))
+        fields.put(key, call.argc == 1 ? call.node : call.args[i], child);
+      else fields.erase(key);
+    }
+    summarized(call, call.is("push") ? "Array.push" : "Array.unshift", call.args);
+    return true;
+  }
+  if (call.is("join")) {
+    Observations elements;
+    bool known = flow.collect(elements, id, true);
+    Refs refs{call.thisArg};
+    if (!call.args.empty()) refs.push_back(call.args.front());
+    refs.insert(refs.end(), elements.writes.begin(), elements.writes.end());
+    summarized(call, "Array.join", refs, known ? Unknown::None : Unknown::NativeGap);
+    return true;
+  }
+  if (fields.length == unknownLength) return false;
+  auto key = numericKey(call.is("shift") || !fields.length ? 0 : fields.length - 1);
+  auto ref = fields.get(key);
+  auto child = fields.child(key);
+  bool known = !fields.length || (ref && child == identity(e.inputs));
+  if (fields.length) {
+    if (call.is("shift")) fields.shift(-1);
+    else {
+      fields.erase(key);
+      --fields.length;
+    }
+  }
+  Refs refs{call.thisArg};
+  if (ref && known) refs.push_back(ref);
+  summarized(call, call.is("pop") ? "Array.pop" : "Array.shift", refs,
+             known ? Unknown::None : Unknown::NativeGap);
+  return true;
+}
+
+inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
+  if (array(e, flow, call)) return true;
+  if (!call.positional || !call.calls.empty()) return false;
+  if ((call.is("Array") || call.is("std_Array")) && identity(e.inputs) &&
+      className(e.inputs) == "Array") {
+    auto& fields = flow.properties[identity(e.inputs)];
+    fields.own = true;
+    auto length = call.argc == 1 ? natural(call.argument(0)) : unknownLength;
+    if (length != unknownLength) fields.length = length;
+    else {
+      fields.length = call.argc;
+      Cursor cur(call.actuals);
+      for (size_t i = 0; i < call.argc; ++i) {
+        auto child = identity(value(cur));
+        if (available(call.args[i])) fields.put(numericKey(i), call.args[i], child);
+      }
+    }
+    summarized(call, "Array", length == unknownLength ? Edges{} : Edges(call.args));
+    return true;
+  }
+  if (call.is("fromCharCode") && tagged(e.inputs, Tag::String) &&
+      load<uint32_t>(e.inputs.data()+1) == call.argc) {
+    Cursor cur(call.actuals);
+    while (cur.left()) if (!className(value(cur)).empty()) return false;
+    summarized(call, "String.fromCharCode", call.args);
+    return true;
+  }
+  if (call.is("stringify") && className(call.receiver) == "JSON" && call.argc) {
+    auto first = call.argument(0);
+    Observations data;
+    bool known = className(first).empty() ||
+                 (identity(first) && flow.collect(data, identity(first), false));
+    Refs refs = call.args;
+    refs.insert(refs.end(), data.writes.begin(), data.writes.end());
+    if (call.argc > 1 && !className(call.argument(1)).empty()) known = false;
+    summarized(call, "JSON.stringify", refs, known ? Unknown::None : Unknown::NativeGap);
+    return true;
+  }
+  if (call.argc && tagged(call.argument(0), Tag::String) && tagged(e.inputs, Tag::String)) {
+    for (string_view name : {"btoa", "atob", "encodeURIComponent", "decodeURIComponent",
+                             "encodeURI", "decodeURI"}) {
+      if (!call.is(name)) continue;
+      summarized(call, name, Edges(call.args).first(1));
+      return true;
+    }
+  }
+  return false;
+}
+
 // Use only a matching invocation of the target. A getter invoked while
 // collecting apply's actuals, or a callback under a different native, must
 // never acquire the wrapper's argument slots.
@@ -43,7 +167,7 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
   call.receiver = copyBytes(value(cur));
   call.constructing = e.record.flags;
   call.argc = load<uint32_t>(e.record.bytes.data() + 12);
-  if (!call.constructing) flow.observe(call.inputs, call.receiver);
+  if (!call.constructing && !arrayMethod(call)) flow.observe(call.inputs, call.receiver);
   scratch_.clear();
   if (!f.natives.empty() && !call.constructing &&
       forward(flow, f.natives.back(), call.argc, call.receiver, call.thisArg, call.args)) {
@@ -73,10 +197,16 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
   auto ref = call.node;
   if (ref) {
     auto& node = nodes_[ref];
+    bool modeled = false;
     if (e.record.flags && call.forwarded && call.calls.size() == 1) {
-      node.count = 0;
-      node.unknown = Unknown::None;
-      if (f.natives.size() == 1 && f.last) nodes_[f.last].count = 0;
+      summarized(call, call.is("apply") ? "Function.apply" : "Function.call", {});
+      modeled = true;
+    } else if (e.record.flags) modeled = summarize(e, flow, call);
+    if (modeled) {
+      if (f.natives.size() == 1 && f.last && call.positional) {
+        nodes_[f.last].count = 0;
+        nodes_[f.last].unknown = Unknown::None;
+      }
     } else {
       extend(ref, call.inputs.writes);
       if (!e.record.flags) node.unknown = Unknown::NativeException;

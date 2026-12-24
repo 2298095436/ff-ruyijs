@@ -319,6 +319,17 @@ class BytecodeTests(unittest.TestCase):
             ("return [a,b][1]", 42, [1]),
             ("let o={x:b,y:b}; o.x=a; return JSON.stringify(o)", '{"x":42,"y":42}', [0, 1]),
             ("let o={x:a,y:b}; delete o.x; return JSON.stringify(o)", '{"y":42}', [1]),
+            ("let o={x:{y:a,z:b}};delete o.x.y;return JSON.stringify(o)", '{"x":{"z":42}}', [1]),
+            ("let o={x:{y:b}};o.x.y=a;return JSON.stringify(o)", '{"x":{"y":42}}', [0]),
+            ("return [a,b].pop()", 42, [1]),
+            ("let v=[a,b]; v.pop(); return v.join('')", "42", [0]),
+            ("let v=[a]; v.x=b; return v.join('-')", "42", [0]),
+            ("let v=[]; v.push(a); v.push(b); v.pop(); return v.pop()", 42, [0]),
+            ("let v=[]; v.push(b,a); return v.pop()", 42, [0]),
+            ("let v=[a,b]; v.length=1; return JSON.stringify(v)", "[42]", [0]),
+            ("let v=[a]; v.unshift(b); return v.shift()", 42, [1]),
+            ("return encodeURIComponent(String.fromCharCode.apply(null,[b]))", "*", [1]),
+            ("return String.fromCharCode(a,b)", "**", [0,1]),
         ]
         for i, (body, expected, sources) in enumerate(cases):
             path = self.directory / f"field-{i}"
@@ -844,6 +855,7 @@ assert threading.enumerate() == before
             with self.assertRaises(FormatError):
                 index.windows()
         index.index.write_bytes(old_index)
+        path.write_bytes(old_window)
         self.assertTrue(index.windows())
         copy = self.directory / "copy.rbc"
         shutil.copyfile(self.path, copy)

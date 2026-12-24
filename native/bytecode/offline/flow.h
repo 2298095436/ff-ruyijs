@@ -69,15 +69,23 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     nodes_[f.last].constant = false;
   } else {
     result(f.last, e.inputs, op);
+    if (auto id = identity(e.inputs); id && oneOf(op, {"NewArray", "NewObject", "NewInit"})) {
+      auto& fields = flow.properties[id];
+      fields.own = true;
+      if (op == "NewArray") fields.length = 0;
+    }
     if (oneOf(op, {"Arguments", "Rest"})) {
       auto id = identity(e.inputs);
       auto formals = info.entry->formals;
       if (id && (op != "Rest" || formals)) {
         auto& fields = flow.properties[id];
         fields = {};
+        fields.own = f.direct;
         size_t off = op == "Rest" ? formals - 1 : 0;
+        if (op == "Rest") fields.length = f.args.size() > off ? f.args.size() - off : 0;
         for (size_t i = off; i < f.args.size(); ++i)
-          if (available(f.args[i])) fields.put(numericKey(i - off), f.args[i]);
+          if (available(f.args[i]))
+            fields.put(numericKey(i - off), f.args[i], identity(valuesOf(nodes_[f.args[i]])));
         if (op == "Arguments" && (info.entry->flags & 2)) f.mapped = &fields;
       }
     }
@@ -85,7 +93,13 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     switch (mutation.kind) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
-      case Mutation::Write: flow.properties[field.object].put(field.key, f.last); break;
+      case Mutation::Write: {
+        auto& fields = flow.properties[field.object];
+        if (fields.length != unknownLength && field.key == string("l\0e\0n\0g\0t\0h\0", 12))
+          fields.truncate(mutation.length);
+        fields.put(field.key, f.last, mutation.child);
+        break;
+      }
       case Mutation::Delete:
         if (e.inputs.size() == 1 && tagged(e.inputs, Tag::True))
           flow.properties[field.object].erase(field.key);
@@ -184,7 +198,10 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     auto it = flow.properties.find(key.object);
     auto producer = it == flow.properties.end() ? 0 : it->second.get(key.key);
     if (producer) inputs.push_back(producer);
-    unknown = producer ? Unknown::Observed : Unknown::Heap;
+    unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
+    if (producer && it->second.own && inputs.back() == producer && inputs.size() > 1 &&
+        std::find(inputs.begin(), inputs.end(), outside) != inputs.end())
+      unknown = Unknown::WindowInput;
   } else if (oneOf(op, {"GetPropSuper", "GetElemSuper", "GetAliasedDebugVar", "GetImport",
                         "GetBoundName"})) {
     unknown = Unknown::Other;
@@ -222,6 +239,13 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     if (field.object) {
       mutation = {op.find("Del") == string::npos ? Mutation::Write : Mutation::Delete,
                   std::move(field), 0};
+      if (mutation.kind == Mutation::Write) {
+        Cursor cur(e.inputs);
+        Bytes last;
+        while (cur.left()) last = value(cur);
+        mutation.child = identity(last);
+        mutation.length = natural(last);
+      }
       if (op.starts_with("Init") && !inputs.empty()) {
         // Initializers keep the receiver, not the latest property writer.
         stack.push_back(inputs[0]);

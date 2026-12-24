@@ -51,6 +51,24 @@ inline string numericKey(int64_t n) {
   return key;
 }
 
+inline constexpr uint64_t unknownLength = UINT64_MAX;
+inline uint64_t indexKey(const string& key) {
+  if (key.empty() || key.size() > 20 || (key.size() > 2 && key.front() == '0'))
+    return unknownLength;
+  uint64_t n = 0;
+  for (size_t i = 0; i < key.size(); i += 2) {
+    if (key[i + 1] || key[i] < '0' || key[i] > '9') return unknownLength;
+    n = n * 10 + (key[i] - '0');
+  }
+  return n < UINT32_MAX ? n : unknownLength;
+}
+
+inline uint64_t natural(Bytes v) {
+  double n;
+  return number(v, n) && n >= 0 && n <= 9007199254740991.0 && std::trunc(n) == n
+             ? uint64_t(n) : unknownLength;
+}
+
 struct Field {
   uint64_t object = 0;
   string key;
@@ -79,11 +97,23 @@ inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
 class Fields {
   std::unordered_map<string, size_t> positions_;
   Refs writers_;
+  std::vector<uint64_t> children_;
  public:
-  void put(const string& key, Ref ref) {
+  bool own = false;
+  uint64_t length = unknownLength;
+  void put(const string& key, Ref ref, uint64_t child = 0) {
     auto [it, added] = positions_.try_emplace(key, writers_.size());
-    if (added) writers_.push_back(ref);
-    else writers_[it->second] = ref;
+    if (added) {
+      writers_.push_back(ref);
+      children_.push_back(child);
+    } else {
+      writers_[it->second] = ref;
+      children_[it->second] = child;
+    }
+    if (length != unknownLength) {
+      auto i = indexKey(key);
+      if (i != unknownLength) length = std::max(length, i + 1);
+    }
   }
   void erase(const string& key) {
     auto it = positions_.find(key);
@@ -96,6 +126,36 @@ class Fields {
     return it == positions_.end() ? 0 : writers_[it->second];
   }
   const Refs& writers() const { return writers_; }
+  uint64_t child(const string& key) const {
+    auto it = positions_.find(key);
+    return it == positions_.end() ? 0 : children_[it->second];
+  }
+  template <class Visit>
+  void each(Visit visit) const {
+    for (auto& [key, i] : positions_) visit(key, writers_[i], children_[i]);
+  }
+  void truncate(uint64_t n) {
+    if (n < length) {
+      std::erase_if(positions_, [&](auto& item) {
+        auto i = indexKey(item.first);
+        if (i == unknownLength || i < n) return false;
+        writers_[item.second] = 0;
+        return true;
+      });
+    }
+    length = n;
+  }
+  void shift(int64_t offset) {
+    Fields after;
+    after.own = own;
+    if (length != unknownLength) after.length = length + offset;
+    each([&](auto& key, Ref ref, uint64_t child) {
+      auto i = indexKey(key);
+      if (i == unknownLength) after.put(key, ref, child);
+      else if (int64_t(i) + offset >= 0) after.put(numericKey(i + offset), ref, child);
+    });
+    *this = std::move(after);
+  }
 };
 
 struct Observations {
@@ -131,6 +191,7 @@ struct Mutation {
   enum { None, Global, Binding, Write, Delete } kind = None;
   Field field;
   uint32_t slot = 0;
+  uint64_t child = 0, length = unknownLength;
 };
 
 struct Activation {
@@ -155,6 +216,36 @@ struct Flow {
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
+  bool collect(Observations& inputs, uint64_t id, bool arrayOnly) const {
+    bool known = true;
+    std::vector<uint64_t> pending{id};
+    std::unordered_set<uint64_t> seen;
+    while (!pending.empty()) {
+      auto object = pending.back();
+      pending.pop_back();
+      if (!seen.insert(object).second) continue;
+      auto it = properties.find(object);
+      if (it == properties.end()) {
+        known = false;
+        continue;
+      }
+      auto& fields = it->second;
+      if (!fields.own) known = false;
+      size_t count = 0;
+      fields.each([&](auto& key, Ref ref, uint64_t child) {
+        if (fields.length != unknownLength || arrayOnly) {
+          auto index = indexKey(key);
+          if (index >= fields.length) return;
+          ++count;
+        }
+        if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
+        if (child) pending.push_back(child);
+      });
+      if (fields.length != unknownLength && count != fields.length) known = false;
+    }
+    std::sort(inputs.writes.begin(), inputs.writes.end());
+    return known;
+  }
   void observe(Observations& inputs, Bytes v) const {
     if (auto id = identity(v)) {
       auto it = properties.find(id);
@@ -177,6 +268,7 @@ class Graph : public All {
   std::deque<Node> nodes_{{}};
   Refs edges_, scratch_, returns_;
   Data outputs_;
+  std::unordered_map<Ref, string_view> summaries_;
 
   Ref add(const Event& e, Edges inputs, Unknown unknown, bool native = false) {
     if (nodes_.size() > maxNodes_)
@@ -246,6 +338,9 @@ class Graph : public All {
   void op(const Event&, Flow&, Activation&);
   void native(const Event&, Flow&, Activation&);
   void nativeEnd(const Event&, Flow&, Activation&);
+  bool summarize(const Event&, Flow&, Boundary&);
+  bool array(const Event&, Flow&, Boundary&);
+  void summarized(Boundary&, string_view, Edges, Unknown = Unknown::None);
   void enter(const Event&, Flow&);
   void leave(const Event&, Flow&);
   void commit(const Event&, Flow&, Activation&);

@@ -93,6 +93,8 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
   else if (op && op->length > 1)
     j.raw(",\"operand\":").immediate(Bytes(script.code).subspan(n.pc + 1, op->length - 1));
   if (constant) j.raw(",\"constant\":").js(output);
+  if (auto it = summaries_.find(ref); it != summaries_.end())
+    j.raw(",\"summary\":").str(it->second);
   if (n.unknown != Unknown::None) j.raw(",\"unknown\":").str(reasons[unsigned(n.unknown)]);
   j.raw("}");
   return std::move(j.data);
