@@ -106,7 +106,9 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
       if (id && (op != "Rest" || formals)) {
         auto& fields = flow.properties[id];
         fields = {};
-        fields.own = f.direct;
+        // The container was created here. Even at a checkpoint the count
+        // is known for nonempty calls, with gaps recorded per position.
+        fields.own = f.direct || f.argc;
         size_t off = op == "Rest" ? formals - 1 : 0;
         bool mapped = op == "Arguments" && (info.entry->flags & 2);
         if (op == "Arguments") {
@@ -125,7 +127,10 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           }
           auto key = numericKey(i - off);
           auto range = f.expanded.at(i);
-          fields.put(key, f.args[i], range ? 0 : identity(valuesOf(nodes_[f.args[i]])));
+          auto child = f.forwarded || f.spread
+                           ? (i < f.actualObjects.size() ? f.actualObjects[i] : 0)
+                           : identity(valuesOf(nodes_[f.args[i]]));
+          fields.put(key, f.args[i], child);
           if (range) fields.argument(key, range);
           if (mapped && i < formals) fields.mapped(key, true);
         }
@@ -407,7 +412,24 @@ inline void Graph::record(const Event& e) {
     case Kind::Leave: return leave(e, flow);
     case Kind::Native: return native(e, flow, f);
     case Kind::Arguments: {
-      auto id = e.record.body().get<uint32_t>();
+      auto body = e.record.body();
+      auto id = body.get<uint32_t>();
+      // An apply or spread writer can return its container (InitElemArray),
+      // a length (push), or a descriptor status. The callee's actuals are
+      // authoritative for object identity; keep the original writer edge.
+      if (id == e.stream->top().id && (f.forwarded || f.spread) &&
+          (trace_.header.options & ObjectIds)) {
+        auto i = body.get<uint32_t>();
+        Cursor values(e.inputs);
+        while (values.left() && i < f.args.size()) {
+          if (auto object = identity(value(values))) {
+            if (f.actualObjects.empty()) f.actualObjects.resize(f.args.size());
+            f.actualObjects[i] = object;
+          }
+          ++i;
+        }
+        break;
+      }
       if (f.asyncWriter && id == e.stream->top().id && className(e.inputs) == "ArrayBuffer") {
         auto buffer = identity(e.inputs);
         if (buffer && !flow.memory.find(buffer)) {

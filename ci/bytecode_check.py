@@ -673,11 +673,44 @@ class BytecodeTests(unittest.TestCase):
             self.assertEqual(a.opaque, "native_gap")
             self.assertEqual(Analysis(index.trace(first=a.index)).nodes[a.index].opaque, "native_gap")
 
+    def test_materialized_argument_values(self):
+        # An InitElemArray node returns the entire array. The actual value
+        # forwarded at that position may be a primitive or a nested object.
+        for i, (expr, values, expected, used) in enumerate((
+            ("r.pop()", "[42,42]", 42, [1]),
+            ("r.reverse().pop()", "[42,42]", 42, [0]),
+            ("Array.prototype.pop.call(arguments)", "[42,42]", 42, [1]),
+            ("JSON.stringify(r.slice(1))", "[{x:42},{y:42}]", '[{"y":42}]', [1]),
+            ("JSON.stringify(r.pop())", "[{x:42},{y:42}]", '{"y":42}', [1]),
+            ("JSON.stringify(arguments[1])", "[{x:42},{y:42}]", '{"y":42}', [1]),
+            ("r.pop()", "{0:42,1:42,length:2}", 42, [1]),
+        )):
+            path = self.directory / f"actual-{i}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                code = "function f(...r){return " + expr + "} f.apply(null," + values + ")"
+                self.assertEqual(ctx.eval(code, filename=ROOT), expected)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values == (42,)]
+            self.assertEqual(len(args), 2)
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[n] for n in used], expr)
+            self.assertFalse(any(r.get("unknown") for r in graph.slice() if r.get("summary")), expr)
+
     def test_materialized_argument_window(self):
         cases = [
             ("function f(){return arguments[1]} f.call(null,41,42)", "Arguments", "GetElem"),
             ("function f(...r){return r[1]} f.apply(null,[41,42])", "Rest", "GetElem"),
             ("function f(x,...r){return r.pop()} f.call(null,41,42)", "Rest", "Array.pop"),
+            ("function f(...r){return r.slice(1).pop()} f.apply(null,[41,42])", "Rest", "Array.pop"),
+            ("function f(...r){return r.reverse().pop()} f.call(null,42,41)", "Rest", "Array.pop"),
+            ("function f(...r){r.unshift(3);return r.pop()} f.call(null,41,42)", "Rest", "Array.pop"),
+            ("function f(...r){r.shift();return r.pop()} f.call(null,41,42)", "Rest", "Array.pop"),
+            ("function f(...r){return +r.join('')} f.apply(null,[4,2])", "Rest", "Array.join"),
+            ("function f(){return +Array.prototype.join.call(arguments,'')} f.call(null,4,2)",
+             "Arguments", "Array.join"),
+            ("function f(...r){return +JSON.stringify(r).slice(1,-1)} f.call(null,42)",
+             "Rest", "JSON.stringify"),
+            ("function f(){return +JSON.stringify(arguments).slice(5,-1)} f.call(null,42)",
+             "Arguments", "JSON.stringify"),
         ]
         for i, (code, container, target) in enumerate(cases):
             path = self.directory / f"materialized-{i}"
@@ -689,9 +722,8 @@ class BytecodeTests(unittest.TestCase):
             nodes = list(full.nodes.values())
             read, = [n for n in nodes if target in (n.op, n.summary)]
             self.assertFalse(read.opaque)
-            starts = [n.index for n in nodes if n.op == container or n.operand in ("apply", "call")
-                      and n.op == "Native"]
-            self.assertEqual(len(starts), 2)
+            starts = [next(n.index for n in nodes if n.op == container),
+                      next(n.index for n in nodes if n.op == "Native" and n.operand in ("apply", "call"))]
             for start in starts:
                 dest = self.directory / f"materialized-{i}-{start}.rbw"
                 index.extract(dest, first=start)

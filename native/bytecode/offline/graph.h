@@ -126,7 +126,8 @@ class Fields {
   std::unordered_map<size_t, ArgumentRange> arguments_;
   // Keep unavailable materialized arguments out of the writer table:
   // neither a missing callback nor a cut slot is a usable graph ref.
-  std::vector<Unknown> missing_;
+  // A reversal can move a single cut argument to a very high sparse index.
+  std::map<uint32_t, Unknown> missing_;
  public:
   // A preview can rule out a key, but cannot identify the last writer.
   // Keep colliding writes separate from exact fields and from one another.
@@ -145,19 +146,15 @@ class Fields {
   bool argumentsLength = false;
   uint64_t length = unknownLength;
   uint64_t arrayLikeLength = unknownLength;
-  void missing(size_t i, Unknown reason) {
-    if (i >= missing_.size()) missing_.resize(i + 1);
-    missing_[i] = reason;
-  }
+  void missing(uint32_t i, Unknown reason) { missing_[i] = reason; }
+  const auto& missing() const { return missing_; }
   Unknown missing(const string& key) const {
     if (missing_.empty()) return Unknown::None;
-    auto i = indexKey(key);
-    return i < missing_.size() ? missing_[i] : Unknown::None;
+    auto it = missing_.find(indexKey(key));
+    return it == missing_.end() ? Unknown::None : it->second;
   }
   void clearMissing(const string& key) {
-    if (missing_.empty()) return;
-    auto i = indexKey(key);
-    if (i < missing_.size()) missing_[i] = Unknown::None;
+    if (!missing_.empty()) missing_.erase(indexKey(key));
   }
   void put(const string& key, Ref ref, uint64_t child = 0) {
     clearMissing(key);
@@ -233,7 +230,8 @@ class Fields {
     for (auto& [key, i] : positions_) visit(key, writers_[i], children_[i]);
   }
   void truncate(uint64_t n) {
-    if (n < missing_.size()) missing_.resize(n);
+    if (!missing_.empty() && n < UINT32_MAX)
+      missing_.erase(missing_.lower_bound(n), missing_.end());
     if (n < length) {
       std::erase_if(positions_, [&](auto& item) {
         auto i = indexKey(item.first);
@@ -250,6 +248,10 @@ class Fields {
     after.partial = std::move(partial);
     after.own = own;
     if (length != unknownLength) after.length = length + offset;
+    for (auto [i, reason] : missing_) {
+      if (int64_t(i) + offset < 0) continue;
+      after.missing(reverse ? length - 1 - i : i + offset, reason);
+    }
     each([&](auto& key, Ref ref, uint64_t child) {
       auto i = indexKey(key);
       if (i != unknownLength && int64_t(i) + offset < 0) return;
@@ -266,6 +268,11 @@ class Fields {
 struct Observations {
   Refs writes;
   std::unordered_set<Ref> seen;
+  bool cut = false;
+  Unknown reason(bool known) const {
+    if (cut) return Unknown::WindowInput;
+    return known ? Unknown::None : Unknown::NativeGap;
+  }
   void include(const Fields& fields) {
     for (auto ref : fields.writers())
       if (ref && seen.insert(ref).second) writes.push_back(ref);
@@ -319,6 +326,7 @@ struct Activation {
   uint32_t argc = 0;
   Ref asyncWriter = 0;
   Refs args, stack, called, partialCall;
+  std::vector<uint64_t> actualObjects;
   ExpandedArguments expanded;
   std::unordered_map<uint64_t, Ref> slots;
   Fields* mapped = nullptr;
@@ -359,6 +367,7 @@ struct Flow {
     for (uint32_t i = 0; i < argc; ++i) {
       auto key = numericKey(i);
       auto writer = it->second.get(key);
+      if (!writer && it->second.missing(key) == Unknown::WindowInput) writer = outside;
       if (!writer) {
         args.clear();
         expanded = {};
@@ -393,6 +402,13 @@ struct Flow {
                         ? fields.arrayLikeLength : fields.length;
       if (!fields.own && !typed) known = false;
       if (arrayOnly && object == id && length == unknownLength) known = false;
+      for (auto [i, reason] : fields.missing()) {
+        if (i >= length) continue;
+        if (length == unknownLength && filter && filter->complete &&
+            !filter->names.contains(numericKey(i))) continue;
+        if (reason == Unknown::WindowInput) inputs.cut = true;
+        known = false;
+      }
       if (fields.length == unknownLength && !arrayOnly) {
         for (auto& p : fields.partial) {
           if (!filter && !p.enumerable) continue;

@@ -62,7 +62,8 @@ inline void Graph::summarized(Boundary& call, string_view name, Edges refs, Unkn
   node.first = uint32_t(edges_.size());
   for (auto ref : refs) {
     if (available(ref)) edges_.push_back(ref);
-    else node.unknown = ref == outside ? Unknown::WindowInput : Unknown::NativeGap;
+    else if (node.unknown != Unknown::WindowInput)
+      node.unknown = ref == outside ? Unknown::WindowInput : Unknown::NativeGap;
   }
   node.count = uint32_t(edges_.size() - node.first);
 }
@@ -94,7 +95,10 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
         fields.argument(key, a);
       } else if (available(call.args[i]))
         fields.put(key, call.argc == 1 ? call.node : call.args[i], child);
-      else fields.erase(key);
+      else {
+        fields.erase(key);
+        fields.missing(start + i, call.args[i] == outside ? Unknown::WindowInput : Unknown::NativeGap);
+      }
     }
     summarized(call, call.is("push") ? "Array.push" : "Array.unshift", call.args);
     return true;
@@ -109,7 +113,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     if (lengthWriter) refs.push_back(lengthWriter);
     if (!call.args.empty() && length > 1) refs.push_back(call.args.front());
     refs.insert(refs.end(), elements.writes.begin(), elements.writes.end());
-    summarized(call, "Array.join", refs, known ? Unknown::None : Unknown::NativeGap);
+    summarized(call, "Array.join", refs, elements.reason(known));
     return true;
   }
   if (length == unknownLength) return false;
@@ -122,6 +126,8 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     Fields result;
     result.length = std::max(first, last) - first;
     result.own = true;
+    for (auto [i, reason] : fields.missing())
+      if (i >= first && i < last) result.missing(i - first, reason);
     fields.each([&](const string& key, Ref writer, uint64_t child) {
       auto i = indexKey(key);
       if (i < first || i >= last) return;
@@ -333,7 +339,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         if (available(call.args[i])) {
           fields.put(key, call.args[i], child);
           if (auto range = call.expanded.at(i)) fields.argument(key, range);
-        }
+        } else fields.missing(i, call.args[i] == outside ? Unknown::WindowInput : Unknown::NativeGap);
       }
     }
     summarized(call, arrayOf ? "Array.of" : "Array",
@@ -392,7 +398,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     std::sort(data.writes.begin(), data.writes.end());
     refs.insert(refs.end(), data.writes.begin(), data.writes.end());
     if (!list.complete || (!filtered && !className(replacer).empty())) known = false;
-    summarized(call, "JSON.stringify", refs, known ? Unknown::None : Unknown::NativeGap);
+    summarized(call, "JSON.stringify", refs, data.reason(known));
     return true;
   }
   if (call.argc && tagged(call.argument(0), Tag::String) && tagged(e.inputs, Tag::String)) {
