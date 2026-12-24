@@ -69,6 +69,15 @@ inline uint64_t natural(Bytes v) {
              ? uint64_t(n) : unknownLength;
 }
 
+inline bool lengthKey(const string& key) {
+  return key == string_view("l\0e\0n\0g\0t\0h\0", 12);
+}
+
+inline uint64_t arrayLength(Bytes value) {
+  if (completeString(value)) return indexKey(stringKey(value));
+  return natural(value);
+}
+
 struct Field {
   uint64_t object = 0;
   string key;
@@ -102,7 +111,10 @@ class Fields {
   std::unordered_map<string, size_t> positions_;
   Refs writers_;
   std::vector<uint64_t> children_;
-  std::vector<bool> hidden_;
+  struct Attributes {
+    bool enumerable = true, writable = true;
+  };
+  std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
  public:
   bool own = false;
@@ -112,7 +124,7 @@ class Fields {
     if (added) {
       writers_.push_back(ref);
       children_.push_back(child);
-      hidden_.push_back(false);
+      attributes_.emplace_back();
     } else {
       writers_[it->second] = ref;
       children_[it->second] = child;
@@ -125,10 +137,17 @@ class Fields {
   }
   bool enumerable(const string& key) const {
     auto it = positions_.find(key);
-    return it != positions_.end() && !hidden_[it->second];
+    return it != positions_.end() && attributes_[it->second].enumerable;
   }
   void enumerable(const string& key, bool visible) {
-    hidden_[positions_.at(key)] = !visible;
+    attributes_[positions_.at(key)].enumerable = visible;
+  }
+  bool writable(const string& key) const {
+    auto it = positions_.find(key);
+    return it == positions_.end() || attributes_[it->second].writable;
+  }
+  void writable(const string& key, bool value) {
+    attributes_[positions_.at(key)].writable = value;
   }
   void argument(const string& key, const ArgumentRange& range) {
     arguments_[positions_.at(key)] = range;
@@ -182,6 +201,7 @@ class Fields {
       auto dest = i == unknownLength ? key : numericKey(i + offset);
       after.put(dest, ref, child);
       if (!enumerable(key)) after.enumerable(dest, false);
+      if (!writable(key)) after.writable(dest, false);
       if (auto a = argument(key)) after.argument(dest, *a);
     });
     *this = std::move(after);

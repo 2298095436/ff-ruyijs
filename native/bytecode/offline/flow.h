@@ -121,7 +121,8 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           }
         }
         auto& fields = flow.properties[field.object];
-        if (fields.length != unknownLength && field.key == string("l\0e\0n\0g\0t\0h\0", 12))
+        if (!fields.writable(field.key) && !op.starts_with("Init")) break;
+        if (fields.length != unknownLength && lengthKey(field.key))
           fields.truncate(mutation.length);
         fields.put(field.key, f.last, mutation.child);
         if (op == "InitHiddenProp" || op == "InitHiddenElem") fields.enumerable(field.key, false);
@@ -303,7 +304,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         Bytes last;
         while (cur.left()) last = value(cur);
         mutation.child = identity(last);
-        mutation.length = natural(last);
+        mutation.length = lengthKey(mutation.field.key) ? arrayLength(last) : unknownLength;
         mutation.indexedView = elementWidth(className(e.inputs)) != 0;
       }
       if (op.starts_with("Init") && !inputs.empty()) {

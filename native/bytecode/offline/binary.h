@@ -275,8 +275,8 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   return false;
 }
 
-inline void possibleWrite(Flow& flow, Boundary& call, Access& a) {
-  auto id = identity(call.receiver);
+inline void possibleWrite(Flow& flow, Boundary& call, Access& a, uint64_t id = 0) {
+  if (!id) id = identity(call.receiver);
   auto& v = flow.memory.views.at(id);
   auto& store = flow.memory.stores[v.store];
   auto size = v.bytes == unknownLength ? maxBytes - v.offset : v.bytes;

@@ -323,6 +323,15 @@ class BytecodeTests(unittest.TestCase):
             ("let o={x:{y:b}};o.x.y=a;return JSON.stringify(o)", '{"x":{"y":42}}', [0]),
             ("let o={x:a};Object.defineProperty(o,'x',{value:b});return o.x", 42, [1]),
             ("let o={x:a};Object.assign(o,{x:b});return o.x", 42, [1]),
+            ("let o={x:a};Object.defineProperty(o,'x',{writable:false});o.x=b;return o.x", 42, [0]),
+            ("let o={x:a};Object.defineProperty(o,'x',{value:undefined});return JSON.stringify(o)",
+             '{}', []),
+            ("let v=[a,b];Object.defineProperty(v,'length',{value:1});return v.pop()", 42, [0]),
+            ("let v=[a,b];Object.defineProperty(v,'0',{value:b});return v.join('')", "4242", [1]),
+            ("let v=[a,b];Object.assign(v,{0:b});return v[0]", 42, [1]),
+            ("let v=[a,b];v.length='1';return v.pop()", 42, [0]),
+            ("let v=new Uint8Array([a,b]);Object.defineProperty(v,0,{value:b});return v[0]", 42, [1]),
+            ("let v=new Uint8Array([a,b]);Object.assign(v,{0:b});return v[0]", 42, [1]),
             ("let o={x:a};Object.defineProperty(o,'y',{value:b});return JSON.stringify(o)",
              '{"x":42}', [0]),
             ("let o={x:a};Object.defineProperty(o,'y',{value:b});return o.y", 42, [1]),
@@ -572,6 +581,12 @@ class BytecodeTests(unittest.TestCase):
             ("x.set([a,b]);x.copyWithin(1,0,2);return x[2]", [1]),
             ("x.set([a,b]);x[0]=b;return y[0]", [1]),
             ("x.set([a,b]);return new DataView(buf).getUint8(2)", [0]),
+            ("Object.assign(x,{0:a,2:b});return x[0]", [0]),
+            ("Object.assign(x,{0:a,2:b});return x[2]", [1]),
+            ("Object.assign(x,{0:a,2:b});return x[1]", []),
+            ("Object.assign(y,{1:a,2:b});return x[3]", [0]),
+            ("Object.assign(y,{1:a},{1:b});return x[2]", [1]),
+            ("Object.defineProperty(y,1,{value:b});x[3]=a;return x[2]", [1]),
         )
         for i, (body, sources) in enumerate(cases):
             path = self.directory / f"alias-{i}"

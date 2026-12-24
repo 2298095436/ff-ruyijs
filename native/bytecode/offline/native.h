@@ -89,35 +89,58 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   }
   if (call.calls.empty() && binary(e, flow, call)) return true;
   if (!call.positional || !call.calls.empty()) return false;
-  if (call.is("DefineProperty") && call.argc == 6 && tagged(e.inputs, Tag::True) &&
-      className(call.argument(0)) == "Object") {
-    auto key = keyOf(identity(call.argument(0)), call.argument(1));
+  if (call.is("DefineProperty") && call.argc == 6 && tagged(e.inputs, Tag::True)) {
+    auto target = call.argument(0);
+    auto type = className(target);
+    if (!oneOf(type, {"Object", "Array", "Arguments"}) && !elementWidth(type)) return false;
+    auto key = keyOf(identity(target), call.argument(1));
     if (!key.object) return false;
     auto& fields = flow.properties[key.object];
     // SpiderMonkey's self-hosted DefineProperty passes the descriptor
-    // flags followed by the value/getter and the setter.
+    // flags followed by the value/getter and the setter. For data fields
+    // an absent value leaves both slots undefined, including writable-only
+    // updates. An explicit value (even undefined) has a null setter.
     auto flags = natural(call.argument(2));
     constexpr uint32_t data = 0x100, accessor = 0x200, visible = 1, hidden = 8;
+    constexpr uint32_t write = 4, readOnly = 32;
+    bool hasValue = (flags & (data | accessor)) == data && tagged(call.argument(4), Tag::Null);
+    if (auto i = indexKey(key.key); elementWidth(type) && i != unknownLength) {
+      auto v = flow.memory.find(key.object);
+      if (!v || !v->covers(i * v->width, v->width)) return false;
+      if (hasValue) {
+        flow.memory.stores[v->store].write(v->offset + i * v->width, v->width, call.node);
+        access(call.node, "native_write", key.object, *v, i * v->width, v->width);
+      }
+      summarized(call, "Object.defineProperty", Edges(call.args).first(hasValue ? 4 : 3));
+      return true;
+    }
     bool enumerable = (flags & visible) || (!(flags & hidden) && fields.enumerable(key.key));
-    if (!(flags & (data | accessor)) && fields.get(key.key)) {
+    bool writable = (flags & write) || (!(flags & readOnly) && fields.get(key.key) &&
+                                       fields.writable(key.key));
+    if (!(flags & accessor) && !hasValue && fields.get(key.key)) {
       fields.enumerable(key.key, enumerable);
+      fields.writable(key.key, writable);
       summarized(call, "Object.defineProperty", Edges(call.args).first(3));
       return true;
     }
-    if ((flags & (data | accessor)) != data || !available(call.args[3]) ||
-        tagged(call.argument(3), Tag::Undefined)) {
+    if (!hasValue || !available(call.args[3])) {
       fields.erase(key.key);
       fields.own = false;
       return false;
     }
+    if (type == "Array" && lengthKey(key.key)) fields.truncate(arrayLength(call.argument(3)));
     fields.put(key.key, call.node, identity(call.argument(3)));
     fields.enumerable(key.key, enumerable);
+    fields.writable(key.key, writable);
     summarized(call, "Object.defineProperty", Edges(call.args).first(4));
     return true;
   }
-  if (call.is("assign") && call.argc && className(e.inputs) == "Object" &&
+  if (call.is("assign") && call.argc &&
+      (oneOf(className(e.inputs), {"Object", "Array"}) || elementWidth(className(e.inputs))) &&
       identity(e.inputs) && identity(e.inputs) == identity(call.argument(0))) {
     auto& target = flow.properties[identity(e.inputs)];
+    auto* view = flow.memory.find(identity(e.inputs));
+    std::map<uint64_t, Ref> elements;
     Cursor cur(call.actuals);
     value(cur);
     Refs refs = call.args;
@@ -125,17 +148,42 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       auto src = value(cur);
       if (identity(src) == identity(e.inputs)) continue;
       auto it = flow.properties.find(identity(src));
-      if (className(src) != "Object" || it == flow.properties.end() || !it->second.own) {
+      if (!oneOf(className(src), {"Object", "Array"}) || it == flow.properties.end() ||
+          !it->second.own) {
         target = {};
+        if (view) possibleWrite(flow, call, accesses_[call.node], identity(e.inputs));
         return false;
       }
       it->second.each([&](const string& key, Ref writer, uint64_t child) {
-        if (!it->second.enumerable(key)) return;
-        target.put(key, writer, child);
+        if (!it->second.enumerable(key) ||
+            (className(src) == "Array" && lengthKey(key))) return;
+        if (auto i = indexKey(key); view && i != unknownLength) {
+          if (view->covers(i * view->width, view->width))
+            elements[i] = writer;
+        } else {
+          if (className(e.inputs) == "Array" && lengthKey(key)) target = {};
+          target.put(key, writer, child);
+          if (auto range = it->second.argument(key)) target.argument(key, *range);
+        }
         refs.push_back(writer);
       });
     }
-    std::sort(refs.begin(), refs.end());
+    if (!elements.empty()) {
+      auto& copy = transfers_[call.node];
+      copy.context = std::count_if(call.args.begin(), call.args.end(), available);
+      copy.toWidth = view->width;
+      copy.offset = elements.begin()->first;
+      for (auto [i, writer] : elements) {
+        flow.memory.stores[view->store].write(view->offset + i * view->width,
+                                              view->width, call.node);
+        copy.ranges.push_back({i, i + 1, writer});
+      }
+      // Sparse numeric keys do not imply a write to the holes.
+      bool contiguous = elements.rbegin()->first + 1 - copy.offset == elements.size();
+      access(call.node, "native_write", identity(e.inputs), *view, copy.offset * view->width,
+             contiguous ? elements.size() * view->width : unknownLength);
+    }
+    std::sort(refs.begin() + call.args.size(), refs.end());
     summarized(call, "Object.assign", refs);
     return true;
   }
