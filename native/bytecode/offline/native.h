@@ -160,11 +160,32 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       load<uint32_t>(e.inputs.data()+1) == call.argc) {
     Cursor cur(call.actuals);
     while (cur.left()) if (!className(value(cur)).empty()) return false;
-    if (call.expanded) {
-      Refs refs;
-      bool known = argumentBytes(call.node, *call.expanded, 0, call.argc, refs);
-      summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
-    } else summarized(call, "String.fromCharCode", call.args);
+    if (!call.expanded.direct && call.expanded.slots.empty()) {
+      summarized(call, "String.fromCharCode", call.args);
+      return true;
+    }
+    Refs refs;
+    bool known = true;
+    for (size_t i = 0; i < call.argc;) {
+      auto range = call.expanded.at(i);
+      if (!range) {
+        refs.push_back(call.args[i++]);
+        continue;
+      }
+      size_t end = call.expanded.direct ? call.argc : i + 1;
+      while (end < call.argc) {
+        auto next = call.expanded.at(end);
+        if (next.bytes != range.bytes || next.offset != range.offset + end - i) break;
+        ++end;
+      }
+      if (!argumentBytes(call.node, *range.bytes, range.offset, end - i, refs)) known = false;
+      if (i || end != call.argc) {
+        observedStores_[call.node].push_back(range.bytes->view.store);
+        accesses_.erase(call.node);
+      }
+      i = end;
+    }
+    summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
   if (call.is("stringify") && className(call.receiver) == "JSON" && call.argc) {
@@ -193,7 +214,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
 // collecting apply's actuals, or a callback under a different native, must
 // never acquire the wrapper's argument slots.
 inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
-                    Ref& thisArg, Refs& args, std::shared_ptr<const ArgumentBytes>& expanded) {
+                    Ref& thisArg, Refs& args, ExpandedArguments& expanded) {
   if (!outer.node || !outer.positional || outer.constructing || outer.invoked ||
       !outer.calls.empty() || className(outer.receiver) != "Function" ||
       !(outer.is("call") || outer.is("apply"))) return false;
@@ -204,6 +225,9 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
   if (outer.is("call")) {
     if (argc != (outer.argc ? outer.argc - 1 : 0)) return false;
     if (argc) args.assign(outer.args.begin() + 1, outer.args.end());
+    if (outer.expanded.direct || !outer.expanded.slots.empty())
+      for (size_t i = 0; i < argc; ++i)
+        if (auto range = outer.expanded.at(i + 1)) expanded.set(i, range);
   } else if (argc) {
     auto array = outer.argument(1);
     auto id = identity(array);
@@ -223,17 +247,24 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
         auto end = (last - 1 - view->offset) / view->width + 1;
         std::fill(args.begin() + start, args.begin() + end, writer);
       });
-      expanded = std::move(snapshot);
+      expanded.direct = std::move(snapshot);
     } else {
       if (!oneOf(className(array), {"Array", "Arguments", "Object"})) return false;
       auto it = flow.properties.find(id);
       if (it == flow.properties.end()) return false;
       if (className(array) == "Object" && !it->second.own) return false;
       args.resize(argc);
-      for (uint32_t i = 0; i < argc; ++i) args[i] = it->second.get(numericKey(i));
+      for (uint32_t i = 0; i < argc; ++i) {
+        auto key = numericKey(i);
+        args[i] = it->second.get(key);
+        if (auto range = it->second.argument(key)) expanded.set(i, *range);
+      }
     }
   }
-  if (!outer.args.empty()) thisArg = outer.args.front();
+  if (!outer.args.empty()) {
+    thisArg = outer.args.front();
+    expanded.receiver = outer.expanded.at(0);
+  }
   return true;
 }
 

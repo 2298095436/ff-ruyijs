@@ -394,6 +394,17 @@ class BytecodeTests(unittest.TestCase):
             ("function f(a,...rest){return rest[0]} f.apply(null,new Uint8Array([42,42]))", [1]),
             ("function f(a,b){b=a;return b} f.apply(null,new Uint8Array([42,42]))", [0]),
             ("let v=new Uint8Array([42,42]);function f(a,b){v[1]=42;return b} f.apply(null,v)", [1]),
+            ("function f(a,b){return b} function g(){return f.apply(null,arguments)} "
+             "g.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(a){return a} function g(x,...r){return f.apply(null,r)} "
+             "g.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(a,b){return b} function g(){arguments[0]=42;return f.apply(null,arguments)} "
+             "g.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(a,b){return a} function g(){arguments[0]=42;return f.apply(null,arguments)} "
+             "g.apply(null,new Uint8Array([42,42]))", [2]),
+            ("function f(x){'use strict';return this} "
+             "Function.prototype.call.apply(f,new Uint8Array([42,42]))", [0]),
+            ("function f(x){return x} Function.prototype.call.apply(f,new Uint8Array([42,42]))", [1]),
             ("function f(){return arguments[134]} f.call(null," + "42,"*134 + "42)", [134]),
         )
         for i, (code, used) in enumerate(cases):
@@ -405,12 +416,14 @@ class BytecodeTests(unittest.TestCase):
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in used], code)
 
     def test_typed_apply_ranges(self):
-        for n, expr in enumerate(("x", "arguments[0]", "String.fromCharCode.apply(null,wide)")):
+        for n, expr in enumerate(("x", "arguments[0]", "String.fromCharCode.apply(null,wide)",
+                                  "get.apply(null,arguments)", "String.fromCharCode.apply(null,arguments)")):
             path = self.directory / f"wide-{n}"
             with self.record(path, OBJECT_IDS=1) as ctx:
                 ctx.eval("""
                     const bytes=new Uint8Array(6), wide=new Uint16Array(bytes.buffer,2,1);
                     bytes[1]=42; bytes[2]=42; bytes[3]=42;
+                    function get(value){return value}
                     function f(x) { return """ + expr + """ }
                     f.apply(null,wide)
                 """, filename=ROOT)

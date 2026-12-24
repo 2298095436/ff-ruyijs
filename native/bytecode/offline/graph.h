@@ -203,7 +203,7 @@ struct Boundary {
   uint32_t argc = 0;
   Ref thisArg = 0;
   Refs calls, args, literal;
-  std::shared_ptr<const ArgumentBytes> expanded;
+  ExpandedArguments expanded;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
   bool applyLength = false;
@@ -235,7 +235,7 @@ struct Activation {
   uint32_t argc = 0;
   Ref asyncWriter = 0;
   Refs args, stack, called, partialCall;
-  std::shared_ptr<const ArgumentBytes> expanded;
+  ExpandedArguments expanded;
   std::unordered_map<uint64_t, Ref> slots;
   Fields* mapped = nullptr;
   std::vector<Boundary> natives;

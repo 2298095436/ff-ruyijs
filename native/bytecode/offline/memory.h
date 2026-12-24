@@ -130,6 +130,23 @@ struct ArgumentBytes {
 struct ArgumentRange {
   std::shared_ptr<const ArgumentBytes> bytes;
   size_t offset = 0;
+  explicit operator bool() const { return bool(bytes); }
+};
+
+// A direct typed apply uses one snapshot. A second apply through arguments
+// or rest can select a suffix and mix original elements with reassigned slots.
+struct ExpandedArguments {
+  ArgumentRange receiver;
+  std::shared_ptr<const ArgumentBytes> direct;
+  std::vector<ArgumentRange> slots;
+  ArgumentRange at(size_t i) const {
+    if (direct) return {direct, i};
+    return i < slots.size() ? slots[i] : ArgumentRange{};
+  }
+  void set(size_t i, const ArgumentRange& range) {
+    if (i >= slots.size()) slots.resize(i + 1);
+    slots[i] = range;
+  }
 };
 
 }  // namespace ruyijs::bytecode::offline

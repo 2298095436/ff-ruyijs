@@ -98,8 +98,9 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         for (size_t i = off; i < f.args.size(); ++i) {
           if (!available(f.args[i])) continue;
           auto key = numericKey(i - off);
-          fields.put(key, f.args[i], f.expanded ? 0 : identity(valuesOf(nodes_[f.args[i]])));
-          if (f.expanded) fields.argument(key, {f.expanded, i});
+          auto range = f.expanded.at(i);
+          fields.put(key, f.args[i], range ? 0 : identity(valuesOf(nodes_[f.args[i]])));
+          if (range) fields.argument(key, range);
         }
         if (op == "Arguments" && (info.entry->flags & 2)) f.mapped = &fields;
       }
@@ -159,7 +160,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   mutation.kind = Mutation::None;
   if (oneOf(op, {"GetLocal", "GetArg", "GetFrameArg", "RetRval", "GetRval"})) {
     Ref producer = 0;
-    bool expanded = false;
+    ArgumentRange expanded;
     if (op == "RetRval" || op == "GetRval") {
       producer = f.result;
     } else {
@@ -167,19 +168,19 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       if (op == "GetArg" && f.mapped) {
         auto key = numericKey(num);
         producer = f.mapped->get(key);
-        expanded = f.mapped->argument(key) != nullptr;
+        if (auto range = f.mapped->argument(key)) expanded = *range;
       }
       if (!producer) {
         auto slot = f.slots.find(num | (arg ? argumentSlot : 0));
         if (slot != f.slots.end()) producer = slot->second;
         else if (arg && num < f.args.size()) {
           producer = f.args[num];
-          expanded = bool(f.expanded);
+          expanded = f.expanded.at(num);
         }
       }
     }
-    if (expanded && f.expanded) {
-      if (!argumentBytes(Ref(nodes_.size()), *f.expanded, num, 1, inputs))
+    if (expanded) {
+      if (!argumentBytes(Ref(nodes_.size()), *expanded.bytes, expanded.offset, 1, inputs))
         unknown = Unknown::NativeGap;
     } else if (available(producer)) inputs.assign(1, producer);
     else if (producer == outside)
@@ -204,12 +205,15 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     }
     unknown = Unknown::Spread;
   } else if (op == "FunctionThis") {
-    if (available(f.receiver)) inputs.assign(1, f.receiver);
+    if (auto& range = f.expanded.receiver; range) {
+      if (!argumentBytes(Ref(nodes_.size()), *range.bytes, range.offset, 1, inputs))
+        unknown = Unknown::NativeGap;
+    } else if (available(f.receiver)) inputs.assign(1, f.receiver);
     else unknown = f.receiver == outside ? Unknown::WindowInput : f.gap;
   } else if (op == "GetActualArg") {
     auto arg = tagged(e.inputs, Tag::Int32) ? load<uint32_t>(e.inputs.data() + 1) : UINT32_MAX;
-    if (arg < f.args.size() && f.expanded) {
-      if (!argumentBytes(Ref(nodes_.size()), *f.expanded, arg, 1, inputs))
+    if (auto range = f.expanded.at(arg); arg < f.args.size() && range) {
+      if (!argumentBytes(Ref(nodes_.size()), *range.bytes, range.offset, 1, inputs))
         unknown = Unknown::NativeGap;
     } else if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
     else if ((arg < f.args.size() && f.args[arg] == outside) ||
