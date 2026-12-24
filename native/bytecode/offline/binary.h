@@ -8,6 +8,26 @@ inline uint64_t optionalIndex(Bytes v, uint64_t fallback) {
   return v.empty() || tagged(v, Tag::Undefined) ? fallback : natural(v);
 }
 
+// Match TextEncoder's USVString conversion and never split a code point
+// at encodeInto's capacity. A preview is insufficient to infer the tail.
+inline uint64_t utf8Bytes(Bytes text, uint64_t capacity = maxBytes) {
+  if (!completeString(text)) return unknownLength;
+  uint64_t used = 0;
+  auto unit = [&](size_t i) { return load<uint16_t>(text.data() + 6 + 2 * i); };
+  for (size_t i = 0; i < text[5]; ++i) {
+    auto c = unit(i);
+    unsigned bytes = c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text[5] &&
+        unit(i + 1) >= 0xdc00 && unit(i + 1) <= 0xdfff) {
+      ++i;
+      bytes = 4;
+    }
+    if (used + bytes > capacity) break;
+    used += bytes;
+  }
+  return used;
+}
+
 inline uint64_t relativeIndex(Bytes v, uint64_t length, uint64_t fallback) {
   if (v.empty() || tagged(v, Tag::Undefined)) return fallback;
   double n;
@@ -122,16 +142,29 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return true;
   }
   if (id && type == "Uint8Array" && owner == "TextEncoder" && call.is("encode")) {
-    auto& v = memory.create(id, unknownLength, 1, ref);
+    bool empty = !call.argc || tagged(first, Tag::Undefined);
+    auto& v = memory.create(id, empty ? 0 : utf8Bytes(first), 1, ref);
     access(ref, "native_write", id, v, 0, v.bytes);
-    return finish("TextEncoder.encode", !call.argc || tagged(first, Tag::String));
+    if (call.positional && refs.size() > 1) refs.resize(1);
+    return finish("TextEncoder.encode", empty || tagged(first, Tag::String));
   }
   if (owner == "TextEncoder" && call.is("encodeInto")) {
     auto dest = identity(call.argument(1));
     auto v = memory.find(dest);
     if (!v) return false;
-    // The v1 result records a dictionary identity, not its written count.
-    // Retain old producers as possible sources for the untouched tail.
+    if (call.positional && refs.size() > 2) refs.resize(2);
+    if (v->bytes != unknownLength && completeString(first)) {
+      auto written = utf8Bytes(first, v->bytes);
+      memory.stores[v->store].write(v->offset, written, ref);
+      access(ref, "native_write", dest, *v, 0, written);
+      auto& fields = flow.properties[id];
+      fields.own = true;
+      fields.put(string("r\0e\0a\0d\0", 8), ref);
+      fields.put(string("w\0r\0i\0t\0t\0e\0n\0", 14), ref);
+      return finish("TextEncoder.encodeInto");
+    }
+    // With unknown capacity or input length the v1 dictionary identity
+    // alone cannot tell which old producers remain in the untouched tail.
     auto count = v->bytes == unknownLength ? maxBytes - v->offset : v->bytes;
     read(*v, 0, count);
     memory.stores[v->store].write(v->offset, count, ref);
@@ -191,6 +224,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("ArrayBuffer.backing");
   }
   if (view && (call.is("length") || call.is("byteLength") || call.is("byteOffset"))) {
+    observedStores_[ref].push_back(view->store);
     auto n = natural(e.inputs);
     auto scale = call.is("length") ? view->width : 1;
     if (n <= maxBytes / scale && !call.is("byteOffset")) view->bytes = n * scale;

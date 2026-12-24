@@ -696,6 +696,14 @@ class BytecodeTests(unittest.TestCase):
             ("let z=new Uint8Array(8);z[7]=a;x[7]=b;return new Uint8Array(z.subarray(0,2).buffer)[7]", [0]),
             ("return new Uint8Array([a,b])[0]", [0]),
             ("let z=new Uint8Array([a,b]);z[1]=a;return z[1]", [0]),
+            ("let z=new Uint8Array([a,b]),t=new Uint8Array(z);t[0]=b;return t[0]", [1]),
+            ("let z=new Uint8Array([a,b]),t=z.slice();t.fill(b);return t[1]", [1]),
+            ("let z=new Uint8Array([a,b]);return new Uint8Array([z[1],z[0]])[1]", [0]),
+            ("let z=new Uint8Array([a,b]);x.set([z[1],z[0]]);return x[0]", [1]),
+            ("let z=new Uint8Array([a,b]);x.set([z[1],z[0]]);return x[0]+x[1]", [0, 1]),
+            ("let z=new TextEncoder().encode('abc');z[0]=a;z[1]=b;return new Uint8Array(z)[1]", [1]),
+            ("let z=new TextEncoder().encode('abc');z[0]=a;z[1]=b;x.set(z,2);return x[3]", [1]),
+            ("let z=new TextEncoder().encode('abc');z[0]=a;z[1]=b;return z.subarray(1)[0]", [1]),
             ("x.set([a,b],1);return x[2]", [1]),
             ("x.set([a,b]);return x[0]+x[1]", [0, 1]),
             ("x[0]=a;x[1]=b;return new Uint8Array(x)[1]", [1]),
@@ -730,6 +738,49 @@ class BytecodeTests(unittest.TestCase):
                 self.assertEqual([(x["offset"], x["bytes"]) for x in mem if x["kind"] == "write"],
                                  [(2, 1), (3, 1)])
                 self.assertEqual(len({x["buffer"] for x in mem}), 1)
+
+    def test_metadata_and_copy_inputs(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                function f(a,b) {
+                  let x=new Uint8Array([a,b]), y=new Uint8Array(x);
+                  return y.length+y.byteOffset+y.buffer.byteLength;
+                }
+                f(41,42)
+            """, filename=ROOT), 4)
+        g = Analysis(Trace(self.path))
+        args = [n.index for n in g.nodes.values() if n.op == "Int8"]
+        self.assertEqual(g.taint(sources=args)["reached"], [])
+        copy = [n for n in g.nodes.values() if n.summary == "TypedArray.copy"][-1]
+        self.assertEqual(g.taint(copy.index, sources=args)["reached"], args)
+
+    def test_encoded_byte_ranges(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval(r"""
+                function f(a,b) {
+                  const enc=new TextEncoder();
+                  const v=new Uint8Array(10);
+                  v[2]=a; v[5]=b;
+                  const s="\u4e2d\ud83d\ude00\ud800";
+                  const n=enc.encode(s).length;
+                  const result=enc.encodeInto(s,v.subarray(2,8));
+                  return [n,result.read,result.written,v[2],v[5]];
+                }
+                f(41,42)
+            """, filename=ROOT), [10, 1, 3, 228, 42])
+        g = Analysis(Trace(self.path))
+        nodes = list(g.nodes.values())
+        args = [n.index for n in nodes if n.op == "Int8" and n.values in ((41,), (42,))]
+        encode, into = [n for n in nodes if n.summary.startswith("TextEncoder.")]
+        self.assertEqual(encode.memory["bytes"], 10)
+        self.assertEqual((into.memory["kind"], into.memory["offset"], into.memory["bytes"]),
+                         ("native_write", 2, 3))
+        head, tail = [n for n in nodes if n.op == "GetElem"]
+        self.assertEqual(g.taint(head.index, sources=[*args, into.index])["reached"], [into.index])
+        self.assertEqual(g.taint(tail.index, sources=[*args, into.index])["reached"], args[1:])
+        for key in ("read", "written"):
+            result, = [n for n in nodes if n.op == "GetProp" and n.operand == key]
+            self.assertIn(into.index, result.deps)
 
     def test_encoding_and_buffer_copy(self):
         with self.record(OBJECT_IDS=1) as ctx:

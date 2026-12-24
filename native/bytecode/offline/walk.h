@@ -25,8 +25,15 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
     return it->second;
   };
   auto allocation = [&](uint32_t stream, uint64_t store) {
-    auto it = allocations_.find({stream, store});
-    if (it != allocations_.end() && it->second != walk.root) select(it->second);
+    // After an overwrite even the upstream allocations are needed only
+    // for their identity. Add contents back solely for requested ranges.
+    while (store) {
+      auto it = allocations_.find({stream, store});
+      if (it == allocations_.end() || it->second == walk.root ||
+          walk.selected.contains(it->second) || (walk.flags[it->second] & Walk::Input)) break;
+      select(it->second);
+      store = transfers_.at(it->second).source;
+    }
   };
   for (auto r : loads) {
     if (auto it = observedStores_.find(r); it != observedStores_.end()) {
@@ -88,7 +95,7 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
     if (std::all_of(d.begin(), d.end(), [&](Ref ref) { return flags[ref] & Walk::Constant; }))
       flags[i] = Walk::Constant;
   }
-  Refs loads;
+  Refs loads, visited;
   auto visit = [&](bool project) {
     Refs stack{root};
     while (!stack.empty()) {
@@ -96,15 +103,17 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
       stack.pop_back();
       if (flags[ref] & Walk::Seen) continue;
       flags[ref] |= Walk::Seen;
+      if (!transfers_.empty()) visited.push_back(ref);
       if ((flags[ref] & Walk::Input) || (fold && (flags[ref] & Walk::Constant))) continue;
       auto d = deps(nodes_[ref]);
       if (fold && (project ? walk.runs.contains(ref) : charRun(walk, ref))) {
         auto& run = walk.runs.at(ref);
         d = run.refs;
-        if (!project) loads.insert(loads.end(), run.reads.begin(), run.reads.end());
-      } else if (project) {
-        if (auto it = walk.selected.find(ref); it != walk.selected.end()) d = it->second;
+        loads.insert(loads.end(), run.reads.begin(), run.reads.end());
       } else if (!transfers_.empty()) {
+        if (project) {
+          if (auto it = walk.selected.find(ref); it != walk.selected.end()) d = it->second;
+        }
         auto it = accesses_.find(ref);
         if ((it != accesses_.end() && oneOf(it->second.kind, {"read", "read_range"})) ||
             observedStores_.contains(ref))
@@ -114,9 +123,16 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
     }
   };
   visit(false);
-  if (!loads.empty() && selectBytes(walk, loads)) {
-    for (auto& flag : flags) flag &= ~Walk::Seen;
+  // An array element feeding a bulk copy can itself be a read from a
+  // different copy. Discard its demand if its output was just excluded.
+  while (!loads.empty() && selectBytes(walk, loads)) {
+    auto previous = loads.size();
+    for (auto ref : visited) flags[ref] &= ~Walk::Seen;
+    visited.clear();
+    loads.clear();
     visit(true);
+    if (loads.size() >= previous) break;
+    if (!loads.empty()) walk.selected.clear();
   }
   return walk;
 }
