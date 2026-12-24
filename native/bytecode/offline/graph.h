@@ -751,6 +751,18 @@ class Graph : public All {
         if (prior(f.args[k])) s.cutArguments[id].push_back(k);
     }
   }
+  // JS frames and native invocations share the stream's monotone id space.
+  // Keep only positional evidence, never the values from before the window.
+  void noteNativeCut(Stream& s, uint64_t start) const {
+    auto& call = flows_.at(s.id).frames.back().natives.back();
+    if (!call.positional || call.argc > (1u << 20)) return;
+    auto note = [&](Ref r, uint32_t slot) {
+      if (available(r) && nodes_[r].index < start)
+        s.cutArguments[s.natives.back().id].push_back(slot);
+    };
+    note(call.thisArg, receiverSlot);
+    for (size_t i = 0; i < call.args.size(); ++i) note(call.args[i], i);
+  }
   Edges deps(const Node& n) const { return Edges(edges_).subspan(n.first, n.count); }
   Bytes valuesOf(const Node& n, Bytes* name = nullptr) const {
     auto b = Bytes(outputs_).subspan(n.output, n.size);

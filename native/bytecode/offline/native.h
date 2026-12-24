@@ -737,6 +737,21 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       }
     }
   }
+  auto cut = e.stream->cutArguments.find(e.stream->natives.back().id);
+  if (cut != e.stream->cutArguments.end() && call.argc <= (1u << 20)) {
+    // The wrapper itself or its argument array may precede the window.
+    // Never move later arguments into earlier missing positions.
+    if (!call.positional) {
+      call.positional = true;
+      call.args.resize(call.argc);
+      if (outer && outer->invoked) outer->forwarded = true;
+    }
+    for (auto slot : cut->second) {
+      if (slot == receiverSlot) {
+        if (!call.thisArg) call.thisArg = outside;
+      } else if (slot < call.args.size() && !call.args[slot]) call.args[slot] = outside;
+    }
+  }
   if (!(trace_.header.options & ObjectIds) && call.positional) literalArgs(e, f, call);
   call.node = add(e, scratch_, Unknown::Native, true);
   f.natives.push_back(std::move(call));

@@ -700,6 +700,63 @@ class BytecodeTests(unittest.TestCase):
                             self.assertFalse(cut.nodes[r.index].deps)
                     self.assertEqual(cut.nodes[missing.index].opaque, "unmodeled_frame_input")
 
+    def test_native_argument_window_evidence(self):
+        for i, expr in enumerate(("String.fromCharCode(41,42)",
+                                  "String.fromCharCode.call(null,41,42)",
+                                  "String.fromCharCode.apply(null,[41,42])",
+                                  "String.fromCharCode.apply(null,new Uint8Array([41,42]))",
+                                  "String.fromCharCode.apply(null,[,42])",
+                                  "btoa.call(null,'A',42)")):
+            path = self.directory / f"native-actuals-{i}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval(expr, filename=ROOT)
+            idx = Index(path)
+            idx.build()
+            full = Analysis(Trace(path))
+            nodes = list(full.nodes.values())
+            target, = [n for n in nodes if n.summary in ("String.fromCharCode", "btoa")]
+            hole = "[,42]" in expr
+            self.assertEqual(target.opaque, "native_gap" if hole else "")
+            starts = [n.index for n in nodes if n.op == "Call" or n.op == "Native" and
+                      n.operand in ("call", "apply", "fromCharCode", "btoa")]
+            last = next(n.index for n in nodes if n.op == "Int8" and n.values == (42,))
+            if "Uint8Array" not in expr:
+                starts.append(last)
+            for start in starts:
+                dest = self.directory / f"native-actuals-{i}-{start}.rbw"
+                idx.extract(dest, first=start)
+                for trace in (idx.trace(first=start), Trace(dest)):
+                    g = Analysis(trace)
+                    actual = g.nodes[target.index]
+                    self.assertEqual(actual.summary, target.summary, (expr, start))
+                    reason = "native_gap" if hole and start == last else "window input"
+                    self.assertEqual(actual.opaque, reason, (expr, start, actual))
+                    self.assertTrue(all(d >= start for d in actual.deps))
+                    if start == last:
+                        reached = g.taint(target.index, sources=[last])["reached"]
+                        self.assertEqual(reached, [] if "btoa" in expr else [last], expr)
+
+    def test_unused_native_argument_outside_window(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                function f() {
+                    const v=[]; v[1]=42; v[0]='A';
+                    return btoa.apply(null,v)
+                }
+                f()
+            """, filename=ROOT), "QQ==")
+        idx = Index(self.path)
+        idx.build()
+        nodes = list(Analysis(Trace(self.path)).nodes.values())
+        first = next(n.index for n in nodes if n.op == "String" and n.values == ("A",))
+        target = next(n.index for n in nodes if n.summary == "btoa")
+        path = self.directory / "unused.rbw"
+        idx.extract(path, first=first)
+        for trace in (idx.trace(first=first), Trace(path)):
+            g = Analysis(trace)
+            self.assertFalse(g.nodes[target].opaque)
+            self.assertEqual(g.taint(target, sources=[first])["reached"], [first])
+
     def test_receiver_without_container_identity(self):
         with self.record(OBJECT_IDS=0) as ctx:
             self.assertEqual(ctx.eval("""

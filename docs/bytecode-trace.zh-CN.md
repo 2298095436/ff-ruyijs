@@ -134,7 +134,7 @@ python -m ruyijs.bytecode slice "$WORK/part.rbw" --fold > "$WORK/part.jsonl"
 | `native boundary` | 未专门建模的原生调用。保留实参、观察到的字段以及 JS 回调返回等可能依赖 |
 
 堆读取、环境和动态名称仍有各自的标记。一行可以同时有输入边和 `unknown`。
-索引查询会在起点前的有限范围核对转发位置。若旧窗口没有保存槽位证据，或回看范围未包含生产者，分析会保留缺口，不能据此推断一定能通过扩窗恢复。
+索引查询会在起点前的有限范围核对转发位置。JS 帧与原生调用都能记录被截断的实参位置。已建模的原生函数只按实际消费的槽位报告缺口，例如 `btoa` 忽略第二个参数。若旧窗口没有保存槽位证据，或回看范围未包含生产者，分析会保留缺口，不能据此推断一定能通过扩窗恢复。
 
 ```python
 from ruyijs.bytecode import Analysis, Index
@@ -251,7 +251,8 @@ rope 只记长度。对象保留类名和可选编号，Symbol、BigInt 记录�
 - `summary` 和 `events` 顺序解码。CLI 计数和建索引时只校验源码块的长度与顺序。脚本、任务、热点和检查点表会随录制增大。
 - `hotspots` 按动态分支后继计数，至少两个不同目标，默认至少命中 3 次。以观测次数乘后继信息熵排序。高分是分发器候选，普通条件分支也可能上榜。
 - `taint` 和 `slice` 依据动态栈、帧槽、实参和返回值回溯显式依赖。打开 `NATIVE` 可按 `Function.prototype.call` 的位置转发接收者和后续实参。没有对象编号时，`apply` 支持栈上直接构造的数组字面量及本帧未改写的 `arguments`。再打开 `OBJECT_IDS` 可按容器的数字键展开已观察到的数组、`arguments` 和普通类数组对象。若能核对自有属性的 getter、接收者和返回顺序，会按展开顺序保存已读取的槽位。对 TypedArray 保存调用时的字节区间，一个形参可关联多个写入。严格模式下形参与 `arguments` 分开记录。重复值不会用作搜索生产者的依据。
-- 对属性记录完整的普通对象、数组和 `arguments`，`Object.keys` 和 `Object.values` 按整数索引升序、其余字符串键插入顺序生成可枚举项。键名追踪首次定义时的动态键，值追踪当前写入。删除后重新插入会更新位置。存在访问器、截断键或缺失槽位时，枚举保留原生边界。
+- 对属性记录完整的普通对象、数组和 `arguments`，`Object.keys` 和 `Object.values` 按整数索引升序、其余字符串键插入顺序生成可枚举项。数组空槽计入长度，枚举时跳过。显式写入的 `undefined` 保留位置。键名追踪首次定义时的动态键，值追踪当前写入。删除后重新插入会更新位置。存在访问器、截断键或缺失槽位时，枚举保留原生边界。
+- 数组长度读取与观测值一致时带 `Array.length` 摘要。长度单独追踪显式长度赋值、扩展数组的索引和 `splice` 的范围参数。固定个数的 `push`、`pop`、`shift`、`unshift` 更新长度，不引入这些操作所处理的元素值。
 - 已识别的原生操作带 `summary`。例如 `String.fromCharCode` 依赖实际字符码，`Array.pop` 消耗末项，`Array.join` 读取数字项和分隔符，`JSON.stringify` 追踪可见的嵌套字段。数组的 push、shift、unshift、长度缩减和字段删除会更新记录。动态名称、代理、访问器、未观察到的堆修改等仍有限制。
 - 有对象编号时，`memory` 描述对象、可见的底层 buffer 编号、从存储头开始的字节 offset 和已知的 bytes。范围左闭右开。视图和 subarray 共享存储，复制构造和 slice 创建独立存储。跨元素宽度的写入只覆盖重叠字节。批量复制节点保存复制当时的源区间。按元素读取时，切片只保留所读区间对应的写入，类型转换按源元素处理。直接查看复制节点时可见完整输入。DataView、TypedArray.set、fill、copyWithin 和 TextEncoder.encode 等会留下写入标记。未能判定准确范围的操作可带 `possible_write`。
 - 观察到 SubtleCrypto 返回的 Promise、同一对象的 then 注册、对应的 promise 任务恢复及唯一 ArrayBuffer 实参时，来源节点带 `async_result`，原始返回仍是 Promise。保留 `native_gap`，录制不包含原生函数内部的指令或逐字节写入。分析也不推断未执行路径、隐式控制依赖或任意跨线程复制。

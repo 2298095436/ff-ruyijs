@@ -281,6 +281,7 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
         // the cut. Stop after the first target or a bounded lookahead.
         context->record(e);
         if (started && rec.kind == Kind::Enter) context->noteCut(s, first, true);
+        if (started && rec.kind == Kind::Native) context->noteNativeCut(s, first);
         if (started && (rec.kind == Kind::Enter || rec.kind == Kind::Leave ||
                         index - first >= 4096)) context.reset();
       }
