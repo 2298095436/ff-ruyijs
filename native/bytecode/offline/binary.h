@@ -72,10 +72,16 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   auto source = memory.find(src);
   Unknown elementGap = Unknown::None;
   Refs refs;
+  bool useReceiver = !call.constructing && (view || owner == "DataView");
   if (call.positional) {
-    if (!call.constructing && (view || owner == "DataView")) refs.push_back(call.thisArg);
+    if (useReceiver) refs.push_back(call.thisArg);
     refs.insert(refs.end(), call.args.begin(), call.args.end());
   }
+  // Drop ignored trailing arguments before taking a transfer snapshot.
+  // Only the consumed positions can carry a window diagnostic.
+  auto consume = [&](size_t count) {
+    if (call.positional && count < call.args.size()) refs.resize(size_t(useReceiver) + count);
+  };
   auto finish = [&](string_view name, bool known = true) {
     if (!call.positional) {
       auto d = deps(nodes_[ref]);
@@ -96,7 +102,13 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return readBytes(flow, ref, from, offset, size, refs);
   };
   auto copyFrom = [&](const View& from, uint64_t start, uint64_t size, unsigned targetWidth) {
-    if (size == unknownLength || !from.covers(start, size)) return false;
+    // An omitted end on a view of unknown length still gives an exact
+    // mapping for every observed in-bounds read. Keep the sparse suffix,
+    // never expose its upper bound as an observed length.
+    if (!from.covers(start, 0)) return false;
+    bool bounded = size != unknownLength;
+    if (!bounded) size = maxBytes - from.offset - start;
+    if (!from.covers(start, size)) return false;
     auto& copy = transfers_[ref];
     copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.source = from.store;
@@ -111,10 +123,11 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
         [&](uint64_t first, uint64_t last, Ref writer) {
           copy.ranges.push_back({first, last, writer});
           refs.push_back(writer);
-        });
+        }) && bounded;
   };
   auto copyArray = [&](const Fields& fields, unsigned targetWidth) {
     if (fields.length == unknownLength) return false;
+    if (fields.lengthSource) refs.push_back(fields.lengthSource);
     auto& copy = transfers_[ref];
     copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.toWidth = targetWidth;
@@ -178,14 +191,14 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     bool empty = !call.argc || tagged(first, Tag::Undefined);
     auto& v = memory.create(id, empty ? 0 : utf8Bytes(first), 1, ref);
     access(ref, "native_write", id, v, 0, v.bytes);
-    if (call.positional && refs.size() > 1) refs.resize(1);
+    consume(1);
     return finish("TextEncoder.encode", empty || tagged(first, Tag::String));
   }
   if (owner == "TextEncoder" && call.is("encodeInto")) {
     auto dest = identity(call.argument(1));
     auto v = memory.find(dest);
     if (!v) return false;
-    if (call.positional && refs.size() > 2) refs.resize(2);
+    consume(2);
     if (v->bytes != unknownLength && completeString(first)) {
       auto written = utf8Bytes(first, v->bytes);
       memory.stores[v->store].write(v->offset, written, ref);
@@ -205,6 +218,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("TextEncoder.encodeInto", false);
   }
   if (id && type == "ArrayBuffer" && call.constructing && call.is("ArrayBuffer")) {
+    consume(2);
     auto& v = memory.buffer(id);
     v.bytes = optionalIndex(first, 0);
     if (v.bytes != unknownLength) memory.stores[id].write(0, v.bytes, ref);
@@ -213,6 +227,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   }
   if (id && call.constructing && (width || type == "DataView") && call.is(type)) {
     if (src && srcType == "ArrayBuffer") {
+      consume(3);
       auto buffer = memory.buffer(src);
       auto offset = optionalIndex(call.argument(1), 0);
       auto length = optionalIndex(call.argument(2), unknownLength);
@@ -229,6 +244,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
       return finish(type == "DataView" ? "DataView.view" : "TypedArray.view");
     }
     if (!width) return false;
+    consume(1);
     bool known = true;
     uint64_t length = optionalIndex(first, 0);
     if (source && elementWidth(srcType)) {
@@ -267,7 +283,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
       (call.is("transfer") || call.is("transferToFixedLength"))) {
     auto bytes = optionalIndex(first, view->bytes);
     if (view->bytes == unknownLength || bytes == unknownLength) return false;
-    if (call.positional && refs.size() > 2) refs.resize(2);
+    consume(1);
     // Only the preserved prefix comes from the old store. Growth produces
     // zeroes and detaches every existing view of the original buffer.
     bool known = copyFrom(*view, 0, std::min(view->bytes, bytes), 1);
@@ -282,13 +298,16 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   }
   if (view && id && (call.is("subarray") || call.is("slice")) &&
       owner == type && (width || type == "ArrayBuffer")) {
+    consume(2);
     auto length = view->length();
     auto begin = relativeIndex(first, length, 0);
-    auto end = relativeIndex(call.argument(1), length, length);
-    if (begin == unknownLength || end == unknownLength) return false;
+    auto limit = call.argument(1);
+    auto end = relativeIndex(limit, length, length);
+    if (begin > maxBytes / view->width || (end > maxBytes / view->width &&
+        !limit.empty() && !tagged(limit, Tag::Undefined))) return false;
     auto offset = begin * view->width;
-    auto bytes = (std::max(begin, end) - begin) * view->width;
-    if (!view->covers(offset, bytes)) return false;
+    auto bytes = end == unknownLength ? unknownLength : (std::max(begin, end) - begin) * view->width;
+    if (!view->covers(offset, bytes == unknownLength ? 0 : bytes)) return false;
     if (call.is("subarray")) {
       auto& sub = memory.views[id] = View{view->store, view->offset + offset, bytes, view->width, true};
       access(ref, "view", id, sub, 0, bytes);
@@ -307,6 +326,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     if (!store) n = dataWidth(call, false);
     auto start = optionalIndex(first, 0);
     if (!n || !view->covers(start, n)) return false;
+    consume(1 + unsigned(store) + unsigned(n > 1));
     if (store) {
       write(*view, start, n);
       return finish("DataView.set");
@@ -330,6 +350,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("TypedArray.reverse", known);
   }
   if (view && elementWidth(owner) && call.is("set")) {
+    consume(2);
     auto at = optionalIndex(call.argument(1), 0);
     uint64_t length = unknownLength;
     bool known = false;
@@ -350,6 +371,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("TypedArray.set", known);
   }
   if (view && elementWidth(owner) && call.is("copyWithin") && view->bytes != unknownLength) {
+    consume(3);
     auto n = view->length();
     auto dest = relativeIndex(first, n, 0);
     auto start = relativeIndex(call.argument(1), n, 0);
@@ -361,6 +383,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("TypedArray.copyWithin", known);
   }
   if (view && id == receiver && elementWidth(owner) && call.is("fill")) {
+    consume(3);
     auto n = view->length();
     auto start = relativeIndex(call.argument(1), n, 0);
     auto end = relativeIndex(call.argument(2), n, n);
@@ -370,6 +393,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   }
   if (source && id == src && owner == "Crypto" && call.is("getRandomValues") &&
       source->bytes != unknownLength) {
+    consume(1);
     memory.stores[source->store].write(source->offset, source->bytes, ref);
     access(ref, "native_write", src, *source, 0, source->bytes);
     return finish("Crypto.getRandomValues", false);

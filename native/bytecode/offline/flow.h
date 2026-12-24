@@ -149,6 +149,21 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     switch (mutation.kind) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
+      case Mutation::ViewRead: {
+        // A typed element can never contain undefined. Keep the base
+        // and index, discarding the speculative read of an absent byte.
+        if (tagged(e.inputs, Tag::Undefined)) {
+          auto& node = nodes_[f.last];
+          auto& read = accesses_.at(f.last);
+          observedStores_[f.last].push_back(read.store);
+          accesses_.erase(f.last);
+          reads_.erase(f.last);
+          node.count = mutation.slot;
+          node.unknown = mutation.inputGap;
+          summaries_[f.last] = "TypedArray.outOfBounds";
+        }
+        break;
+      }
       case Mutation::LengthRead: {
         auto& fields = flow.properties.at(field.object);
         auto& node = nodes_[f.last];
@@ -186,7 +201,8 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           if (i != unknownLength) {
             if (i < v->length() && v->covers(i * v->width, v->width)) {
               flow.memory.stores[v->store].write(v->offset + i * v->width, v->width, f.last);
-              access(f.last, "write", field.object, *v, i * v->width, v->width);
+              access(f.last, v->bytes == unknownLength ? "possible_write" : "write",
+                     field.object, *v, i * v->width, v->width);
             }
             break;
           }
@@ -333,12 +349,22 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     auto key = property(e, num, atom);
     auto v = flow.memory.find(key.object);
     auto i = v && !key.truncatedLength ? indexKey(key.key) : unknownLength;
-    if (v && i != unknownLength && i < v->length() && v->covers(i * v->width, v->width) &&
-        elementWidth(className(e.inputs))) {
+    if (v && i != unknownLength && elementWidth(className(e.inputs))) {
       auto start = i * v->width;
-      bool known = readBytes(flow, Ref(nodes_.size()), *v, start, v->width, inputs);
-      access(Ref(nodes_.size()), "read", key.object, *v, start, v->width);
-      if (!known && unknown == Unknown::None) unknown = Unknown::NativeGap;
+      auto ref = Ref(nodes_.size());
+      if (!v->covers(start, v->width)) {
+        observedStores_[ref].push_back(v->store);
+        summaries_[ref] = "TypedArray.outOfBounds";
+      } else {
+        if (v->bytes == unknownLength) {
+          auto count = std::count_if(inputs.begin(), inputs.end(), available);
+          mutation = {Mutation::ViewRead, {}, uint32_t(count)};
+          mutation.inputGap = unknown;
+        }
+        bool known = readBytes(flow, ref, *v, start, v->width, inputs);
+        access(ref, "read", key.object, *v, start, v->width);
+        if (!known && unknown == Unknown::None) unknown = Unknown::NativeGap;
+      }
     } else {
       auto it = flow.properties.find(key.object);
       auto producer = it == flow.properties.end() || key.truncatedLength ? 0 : it->second.get(key.key);

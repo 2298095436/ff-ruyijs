@@ -397,12 +397,13 @@ struct Boundary {
 };
 
 struct Mutation {
-  enum { None, Global, Binding, Write, Delete, Getter, Hole, LengthRead } kind = None;
+  enum { None, Global, Binding, Write, Delete, Getter, Hole, LengthRead, ViewRead } kind = None;
   Field field;
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
   bool indexedView = false;
   Ref keySource = 0;
+  Unknown inputGap = Unknown::None;
 };
 
 struct Activation {
@@ -492,6 +493,13 @@ struct Flow {
                         ? fields.arrayLikeLength : fields.length;
       if (!fields.own && !typed) known = false;
       if (arrayOnly && object == id && length == unknownLength) known = false;
+      // Arrays serialize up to length, including trailing holes. The
+      // caller already handles the outer join's (possibly borrowed) length.
+      if (fields.length != unknownLength && (!arrayOnly || object != id)) {
+        auto source = fields.lengthSource;
+        if (source == outside) inputs.cut = true;
+        else if (source && inputs.seen.insert(source).second) inputs.writes.push_back(source);
+      }
       for (auto [i, reason] : fields.missing()) {
         if (i >= length) continue;
         if (length == unknownLength && filter && filter->complete &&

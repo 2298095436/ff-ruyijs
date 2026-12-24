@@ -422,6 +422,13 @@ class BytecodeTests(unittest.TestCase):
             ("let v=[a]; v.x=b; return v.join('-')", "42", [0]),
             ("let v=[]; v.push(a); v.push(b); v.pop(); return v.pop()", 42, [0]),
             ("let v=[]; v.push(b,a); return v.pop()", 42, [0]),
+            ("let v=[]; return v.push(a,b)", 2, []),
+            ("let v=[]; v.length=a; return v.unshift(b)", 43, [0]),
+            ("let v=[a,0]; v.length=b-41; return JSON.stringify(v)", "[42]", [0,1]),
+            ("let v=[a,0]; v.length=b-41; return JSON.stringify({v})", '{"v":[42]}', [0,1]),
+            ("let v=[a,0]; v.length=b-41; return JSON.stringify(new Uint8Array(v))",
+             '{"0":42}', [0,1]),
+            ("let keys=[];keys.push('y');return JSON.stringify({x:a,y:b},keys)", '{"y":42}', [1]),
             ("let v=[a,b]; v.length=1; return JSON.stringify(v)", "[42]", [0]),
             ("let v=[a]; v.unshift(b); return v.shift()", 42, [1]),
             ("return encodeURIComponent(String.fromCharCode.apply(null,[b]))", "*", [1]),
@@ -449,6 +456,8 @@ class BytecodeTests(unittest.TestCase):
             ("let v=[];Object.defineProperty(v,'length',{value:b});v.pop();return v.length", 41, [1]),
             ("let v=[];Object.assign(v,{length:b});v.push(a);return v.length", 43, [1]),
             ("let v=[];Object.assign(v,{length:a});Object.assign(v,{[b]:a});return v.length", 43, [1]),
+            ("let v=[b];v.length=a;return v.concat([]).length", 41, [0]),
+            ("let v=[b];v.length=a;return [].concat(v).length", 41, [0]),
         )
         for i, (body, expected, positions) in enumerate(cases):
             path = self.directory / f"array-length-{i}"
@@ -1063,6 +1072,15 @@ class BytecodeTests(unittest.TestCase):
             ("Object.assign(y,{1:a,2:b});return x[3]", [0]),
             ("Object.assign(y,{1:a},{1:b});return x[2]", [1]),
             ("Object.defineProperty(y,1,{value:b});x[3]=a;return x[2]", [1]),
+            ("return new Uint8Array([a],b)[0]", [0]),
+            ("let v=new Uint8Array(1,b);v[0]=a;return v[0]", [0]),
+            ("x[0]=a;return x.subarray(0,1,b)[0]", [0]),
+            ("x[0]=a;return x.slice(0,1,b)[0]", [0]),
+            ("x.set([a],0,b);return x[0]", [0]),
+            ("x.fill(a,0,1,b);return x[0]", [0]),
+            ("x[1]=a;x.copyWithin(0,1,2,b);return x[0]", [0]),
+            ("let v=new DataView(buf);v.setUint8(0,a,b);return v.getUint8(0,b)", [0]),
+            ("let v=new DataView(buf);v.setUint16(0,a,b);return v.getUint16(0,b)", [0,1]),
         )
         for i, (body, sources) in enumerate(cases):
             path = self.directory / f"alias-{i}"
@@ -1098,6 +1116,59 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(g.taint(sources=args)["reached"], [])
         copy = [n for n in g.nodes.values() if n.summary == "TypedArray.copy"][-1]
         self.assertEqual(g.taint(copy.index, sources=args)["reached"], args)
+
+    def test_unknown_encoded_length(self):
+        # The v1 string preview cannot determine the encoded length. The
+        # observed index is still enough to select its source byte.
+        cases = (
+            ("new Uint8Array(v)", 1, 42),
+            ("new Uint16Array(v)", 1, 42),
+            ("v.slice()", 1, 42),
+            ("v.slice(1,undefined)", 0, 42),
+            ("v.subarray(1)", 0, 43),
+            ("v.subarray(1).slice()", 0, 42),
+            ("new Uint8Array(v.buffer.slice(1))", 0, 42),
+        )
+        for i, (expr, index, expected) in enumerate(cases):
+            path = self.directory / f"open-ended-{i}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function f(a,b,c) {
+                        let v=new TextEncoder().encode('abcdefghijklmnopqrstuvwxyz');
+                        v[0]=a; v[1]=b;
+                        let result=""" + expr + """;
+                        v[1]=c;
+                        return result[""" + str(index) + """];
+                    }
+                    f(41,42,43)
+                """, filename=ROOT), expected)
+            graph = Analysis(Trace(path))
+            writes = [n.index for n in graph.nodes.values() if n.op == "SetElem"]
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(graph.taint(sources=writes)["reached"], [writes[expected-41]], expr)
+            rows = list(graph.slice(fold=True))
+            self.assertTrue(any(r.get("memory", {}).get("kind") == "read" for r in rows))
+            self.assertTrue(all("bytes" not in r["memory"] for r in rows
+                                if r.get("memory", {}).get("kind") == "native_write"))
+
+    def test_out_of_bounds_with_unknown_length(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                function f(a,i) {
+                    const v=new TextEncoder().encode('abcdefghijklmnopqrstuvwxyz');
+                    v[i]=a;
+                    return v[i];
+                }
+                f(41,99)
+            """, filename=ROOT)
+        graph = Analysis(Trace(self.path))
+        value, index = [n.index for n in graph.nodes.values() if n.op == "Int8"]
+        read, = [r for r in graph.slice() if r["op"] == "GetElem"]
+        self.assertNotIn("memory", read)
+        self.assertEqual(read["summary"], "TypedArray.outOfBounds")
+        self.assertEqual(graph.taint(sources=[value, index])["reached"], [index])
+        write, = [n for n in graph.nodes.values() if n.op == "SetElem"]
+        self.assertEqual(write.memory["kind"], "possible_write")
 
     def test_encoded_byte_ranges(self):
         with self.record(OBJECT_IDS=1) as ctx:

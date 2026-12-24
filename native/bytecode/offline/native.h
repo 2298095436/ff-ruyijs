@@ -35,9 +35,6 @@ inline void Graph::propertyList(const Flow& flow, uint64_t id, PropertyList& lis
       if (summary != summaries_.end() && summary->second == "Object.defineProperty" &&
           d.size() == 4)
         value = valuesOf(nodes_[d[3]]);
-      else if (summary != summaries_.end() && oneOf(summary->second, {"Array.push", "Array.unshift"}) &&
-               d.size() == 1)
-        value = valuesOf(nodes_[d[0]]);
       else list.complete = false;
     } else {
       auto& s = trace_.streams.at(n.stream);
@@ -92,17 +89,18 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     auto end = natural(e.inputs);
     if (end > UINT32_MAX || end < call.argc) return false;
     if (fields.length != unknownLength && fields.length != end - call.argc) fields = {};
+    bool known = fields.length != unknownLength;
     if (call.is("unshift") && call.argc) fields.shift(call.argc);
     fields.length = end;
     auto start = call.is("push") ? end - call.argc : 0;
     Cursor cur(call.actuals);
-    for (size_t i = 0; i < call.argc; ++i) {
-      auto arg = value(cur);
-      if (call.argc == 1 && available(call.args[i]) && !call.expanded.at(i))
-        fields.put(numericKey(start), call.node, identity(arg));
-      else putArgument(fields, start + i, i, arg);
-    }
-    summarized(call, call.is("push") ? "Array.push" : "Array.unshift", call.args);
+    // The slots consume the arguments. The native return is the new
+    // length, independent of the values stored in those slots.
+    for (size_t i = 0; i < call.argc; ++i) putArgument(fields, start + i, i, value(cur));
+    Refs refs{call.thisArg};
+    if (fields.lengthSource) refs.push_back(fields.lengthSource);
+    summarized(call, call.is("push") ? "Array.push" : "Array.unshift", refs,
+               known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
   auto& length = borrowed ? fields.arrayLikeLength : fields.length;
@@ -127,6 +125,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     result.own = true;
     fields.copyRange(result, 0, length, 0);
     Refs refs{call.thisArg};
+    if (lengthWriter) refs.push_back(lengthWriter);
     Cursor cur(call.actuals);
     for (size_t i = 0; i < call.argc; ++i) {
       auto arg = value(cur);
@@ -138,6 +137,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
         it->second.copyRange(result, 0, it->second.length, start);
         result.length = start + it->second.length;
         refs.push_back(call.args[i]);
+        if (it->second.lengthSource) refs.push_back(it->second.lengthSource);
       } else {
         if (!className(arg).empty() || result.length >= UINT32_MAX) return false;
         putArgument(result, result.length, i, arg);

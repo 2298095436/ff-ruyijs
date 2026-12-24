@@ -252,9 +252,10 @@ rope 只记长度。对象保留类名和可选编号，Symbol、BigInt 记录�
 - `hotspots` 按动态分支后继计数，至少两个不同目标，默认至少命中 3 次。以观测次数乘后继信息熵排序。高分是分发器候选，普通条件分支也可能上榜。
 - `taint` 和 `slice` 依据动态栈、帧槽、实参和返回值回溯显式依赖。打开 `NATIVE` 可按 `Function.prototype.call` 的位置转发接收者和后续实参。没有对象编号时，`apply` 支持栈上直接构造的数组字面量及本帧未改写的 `arguments`。再打开 `OBJECT_IDS` 可按容器的数字键展开已观察到的数组、`arguments` 和普通类数组对象。若能核对自有属性的 getter、接收者和返回顺序，会按展开顺序保存已读取的槽位。对 TypedArray 保存调用时的字节区间，一个形参可关联多个写入。严格模式下形参与 `arguments` 分开记录。重复值不会用作搜索生产者的依据。
 - 对属性记录完整的普通对象、数组和 `arguments`，`Object.keys` 和 `Object.values` 按整数索引升序、其余字符串键插入顺序生成可枚举项。数组空槽计入长度，枚举时跳过。显式写入的 `undefined` 保留位置。键名追踪首次定义时的动态键，值追踪当前写入。删除后重新插入会更新位置。存在访问器、截断键或缺失槽位时，枚举保留原生边界。
-- 数组长度读取与观测值一致时带 `Array.length` 摘要。长度单独追踪显式长度赋值、扩展数组的索引和 `splice` 的范围参数。固定个数的 `push`、`pop`、`shift`、`unshift` 更新长度，不引入这些操作所处理的元素值。
+- 数组长度读取与观测值一致时带 `Array.length` 摘要。长度单独追踪显式长度赋值、扩展数组的索引和 `splice` 的范围参数。固定个数的 `push`、`pop`、`shift`、`unshift` 更新长度，不引入这些操作所处理的元素值。`push` 和 `unshift` 的返回值依赖原长度，后续读取每个新增元素时直接追到对应实参。数组拼接、构造类型化数组及序列化嵌套数组时也会保留长度来源。
 - 已识别的原生操作带 `summary`。例如 `String.fromCharCode` 依赖实际字符码，`Array.pop` 消耗末项，`Array.join` 读取数字项和分隔符，`JSON.stringify` 追踪可见的嵌套字段。数组的 push、shift、unshift、长度缩减和字段删除会更新记录。动态名称、代理、访问器、未观察到的堆修改等仍有限制。
 - 有对象编号时，`memory` 描述对象、可见的底层 buffer 编号、从存储头开始的字节 offset 和已知的 bytes。范围左闭右开。视图和 subarray 共享存储，复制构造和 slice 创建独立存储。跨元素宽度的写入只覆盖重叠字节。批量复制节点保存复制当时的源区间。按元素读取时，切片只保留所读区间对应的写入，类型转换按源元素处理。直接查看复制节点时可见完整输入。DataView、TypedArray.set、fill、copyWithin 和 TextEncoder.encode 等会留下写入标记。未能判定准确范围的操作可带 `possible_write`。
+- 当字符串摘要被截断时，`TextEncoder.encode` 的输出字节数可能未知。省略终点的 `subarray`、`slice` 及复制构造仍可追踪读到的元素。长度未知时省略 `memory.bytes`，复制节点保留 `native_gap`。若读取类型化数组的数字索引得到 `undefined`，`TypedArray.outOfBounds` 只保留接收者和索引，排除推测的字节写入。
 - 观察到 SubtleCrypto 返回的 Promise、同一对象的 then 注册、对应的 promise 任务恢复及唯一 ArrayBuffer 实参时，来源节点带 `async_result`，原始返回仍是 Promise。保留 `native_gap`，录制不包含原生函数内部的指令或逐字节写入。分析也不推断未执行路径、隐式控制依赖或任意跨线程复制。
 - `slice --fold` 折叠可验证的基本值运算，检查实测结果及有符号零。同一位置用 `s += ch` 或 `s = s.concat(ch)` 连续追加至少 3 个可核对的 `String.fromCharCode` 单字符时，可输出 `CharCodeConcat`。对单参数 `concat` 还会核对自托管函数的接收者、实参和返回路径。`id` 和 `first` 分别指向末次和首次追加的 Add 或 Call 事件，`count` 给出字符数，输入保留初始字符串和相关写入。连续视图读取带 `memory.kind=read_range`，普通数组和连续常量字符码分别带 `start_index` 和 `start_code`。显式输入保持 Input。省略 `--fold` 可逐条查看，`taint` 始终在原图上运行。
 - IR 保留原事件编号，父调用可能引用后出现的子返回。Python 的 `graph.nodes[i].summary`、`graph.nodes[i].memory` 和 `graph.nodes[i].opaque` 可单独查看。分析默认限制为 100 万个节点，可用 `--max-nodes` 调整。
