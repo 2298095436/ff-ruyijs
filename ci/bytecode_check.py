@@ -373,6 +373,11 @@ class BytecodeTests(unittest.TestCase):
             ("function f(){return arguments[1]} f.apply(42,[42,42])", [2]),
             ("function f(...args){return args[1]} f.call(42,42,42)", [2]),
             ("function f(a,b){return b} let v=new Uint8Array(2);v[0]=42;v[1]=42;f.apply(null,v)", [1]),
+            ("function f(a,b){return b} f.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(){return arguments[1]} f.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(a,...rest){return rest[0]} f.apply(null,new Uint8Array([42,42]))", [1]),
+            ("function f(a,b){b=a;return b} f.apply(null,new Uint8Array([42,42]))", [0]),
+            ("let v=new Uint8Array([42,42]);function f(a,b){v[1]=42;return b} f.apply(null,v)", [1]),
             ("function f(){return arguments[134]} f.call(null," + "42,"*134 + "42)", [134]),
         )
         for i, (code, used) in enumerate(cases):
@@ -382,6 +387,24 @@ class BytecodeTests(unittest.TestCase):
             graph = Analysis(Trace(path))
             args = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values == (42,)]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in used], code)
+
+    def test_typed_apply_ranges(self):
+        for n, expr in enumerate(("x", "arguments[0]", "String.fromCharCode.apply(null,wide)")):
+            path = self.directory / f"wide-{n}"
+            with self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""
+                    const bytes=new Uint8Array(6), wide=new Uint16Array(bytes.buffer,2,1);
+                    bytes[1]=42; bytes[2]=42; bytes[3]=42;
+                    function f(x) { return """ + expr + """ }
+                    f.apply(null,wide)
+                """, filename=ROOT)
+            g = Analysis(Trace(path))
+            writes = [r.index for r in g.nodes.values() if r.op == "SetElem"]
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(g.taint(sources=writes)["reached"], writes[1:])
+            read, = [r for r in g.slice() if r.get("memory", {}).get("kind") == "read"]
+            self.assertEqual((read["memory"]["offset"], read["memory"]["bytes"]), (2, 2))
+            self.assertNotIn("unknown", read)
 
     def test_frame_gap_reasons(self):
         with self.record(OBJECT_IDS=1) as ctx:

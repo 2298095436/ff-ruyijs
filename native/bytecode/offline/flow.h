@@ -23,7 +23,8 @@ inline void Graph::enter(const Event& e, Flow& flow) {
   if (!caller.natives.empty()) {
     auto& call = caller.natives.back();
     child.gap = Unknown::NativeGap;
-    if (forward(flow, call, argc, e.record.bytes.subspan(24), child.receiver, child.args))
+    if (forward(flow, call, argc, e.record.bytes.subspan(24), child.receiver, child.args,
+                child.expanded))
       child.forwarded = child.direct = true;
     return;
   }
@@ -93,9 +94,12 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         fields.own = f.direct;
         size_t off = op == "Rest" ? formals - 1 : 0;
         if (op == "Rest") fields.length = f.args.size() > off ? f.args.size() - off : 0;
-        for (size_t i = off; i < f.args.size(); ++i)
-          if (available(f.args[i]))
-            fields.put(numericKey(i - off), f.args[i], identity(valuesOf(nodes_[f.args[i]])));
+        for (size_t i = off; i < f.args.size(); ++i) {
+          if (!available(f.args[i])) continue;
+          auto key = numericKey(i - off);
+          fields.put(key, f.args[i], f.expanded ? 0 : identity(valuesOf(nodes_[f.args[i]])));
+          if (f.expanded) fields.argument(key, {f.expanded, i});
+        }
         if (op == "Arguments" && (info.entry->flags & 2)) f.mapped = &fields;
       }
     }
@@ -153,18 +157,29 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   mutation.kind = Mutation::None;
   if (oneOf(op, {"GetLocal", "GetArg", "GetFrameArg", "RetRval", "GetRval"})) {
     Ref producer = 0;
+    bool expanded = false;
     if (op == "RetRval" || op == "GetRval") {
       producer = f.result;
     } else {
       bool arg = op != "GetLocal";
-      if (op == "GetArg" && f.mapped) producer = f.mapped->get(numericKey(num));
+      if (op == "GetArg" && f.mapped) {
+        auto key = numericKey(num);
+        producer = f.mapped->get(key);
+        expanded = f.mapped->argument(key) != nullptr;
+      }
       if (!producer) {
         auto slot = f.slots.find(num | (arg ? argumentSlot : 0));
         if (slot != f.slots.end()) producer = slot->second;
-        else if (arg && num < f.args.size()) producer = f.args[num];
+        else if (arg && num < f.args.size()) {
+          producer = f.args[num];
+          expanded = bool(f.expanded);
+        }
       }
     }
-    if (available(producer)) inputs.assign(1, producer);
+    if (expanded && f.expanded) {
+      if (!argumentBytes(Ref(nodes_.size()), *f.expanded, num, 1, inputs))
+        unknown = Unknown::NativeGap;
+    } else if (available(producer)) inputs.assign(1, producer);
     else if (producer == outside)
       unknown = Unknown::WindowInput;
     else if (op == "GetArg" || op == "GetFrameArg")
@@ -191,7 +206,10 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     else unknown = f.receiver == outside ? Unknown::WindowInput : f.gap;
   } else if (op == "GetActualArg") {
     auto arg = tagged(e.inputs, Tag::Int32) ? load<uint32_t>(e.inputs.data() + 1) : UINT32_MAX;
-    if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
+    if (arg < f.args.size() && f.expanded) {
+      if (!argumentBytes(Ref(nodes_.size()), *f.expanded, arg, 1, inputs))
+        unknown = Unknown::NativeGap;
+    } else if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
     else if (arg < f.args.size() && f.args[arg] == outside) unknown = Unknown::WindowInput;
     else unknown = arg < f.argc ? f.gap : Unknown::Argument;
   } else if (op == "GetGName" || op == "GetName") {
@@ -225,9 +243,14 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     } else {
       auto it = flow.properties.find(key.object);
       auto producer = it == flow.properties.end() ? 0 : it->second.get(key.key);
-      if (producer) inputs.push_back(producer);
-      if (unknown == Unknown::None)
-        unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
+      if (auto a = producer ? it->second.argument(key.key) : nullptr) {
+        if (!argumentBytes(Ref(nodes_.size()), *a->bytes, a->offset, 1, inputs))
+          unknown = Unknown::NativeGap;
+      } else {
+        if (producer) inputs.push_back(producer);
+        if (unknown == Unknown::None)
+          unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
+      }
     }
   } else if (oneOf(op, {"GetPropSuper", "GetElemSuper", "GetAliasedDebugVar", "GetImport",
                         "GetBoundName"})) {

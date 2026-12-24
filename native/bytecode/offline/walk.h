@@ -104,7 +104,8 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
         if (auto it = walk.selected.find(ref); it != walk.selected.end()) d = it->second;
       } else if (!transfers_.empty()) {
         auto it = accesses_.find(ref);
-        if (it != accesses_.end() && it->second.kind == "read") loads.push_back(ref);
+        if (it != accesses_.end() && oneOf(it->second.kind, {"read", "read_range"}))
+          loads.push_back(ref);
       }
       stack.insert(stack.end(), d.begin(), d.end());
     }

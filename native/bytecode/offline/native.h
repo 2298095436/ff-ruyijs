@@ -157,7 +157,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       load<uint32_t>(e.inputs.data()+1) == call.argc) {
     Cursor cur(call.actuals);
     while (cur.left()) if (!className(value(cur)).empty()) return false;
-    summarized(call, "String.fromCharCode", call.args);
+    if (call.expanded) {
+      Refs refs;
+      bool known = argumentBytes(call.node, *call.expanded, 0, call.argc, refs);
+      summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
+    } else summarized(call, "String.fromCharCode", call.args);
     return true;
   }
   if (call.is("stringify") && className(call.receiver) == "JSON" && call.argc) {
@@ -186,7 +190,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
 // collecting apply's actuals, or a callback under a different native, must
 // never acquire the wrapper's argument slots.
 inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
-                    Ref& thisArg, Refs& args) {
+                    Ref& thisArg, Refs& args, std::shared_ptr<const ArgumentBytes>& expanded) {
   if (!outer.node || !outer.positional || outer.constructing || outer.invoked ||
       !outer.calls.empty() || className(outer.receiver) != "Function" ||
       !(outer.is("call") || outer.is("apply"))) return false;
@@ -205,15 +209,18 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
       args = std::move(outer.literal);
     } else if (auto view = flow.memory.find(id); view && elementWidth(className(array))) {
       if (view->length() != unknownLength && view->length() != argc) return false;
+      auto size = uint64_t(argc) * view->width;
+      if (!view->covers(0, size)) return false;
       auto& storage = flow.memory.stores[view->store];
-      Refs writers;
+      auto snapshot = std::make_shared<ArgumentBytes>(ArgumentBytes{id, *view, {}});
       args.resize(argc);
-      for (uint32_t i = 0; i < argc; ++i) {
-        writers.clear();
-        auto start = view->offset + uint64_t(i) * view->width;
-        if (storage.read(start, view->width, writers) && writers.size() == 1)
-          args[i] = writers[0];
-      }
+      storage.ranges(view->offset, size, [&](uint64_t first, uint64_t last, Ref writer) {
+        snapshot->ranges.push_back({first, last, writer});
+        auto start = (first - view->offset) / view->width;
+        auto end = (last - 1 - view->offset) / view->width + 1;
+        std::fill(args.begin() + start, args.begin() + end, writer);
+      });
+      expanded = std::move(snapshot);
     } else {
       if (!oneOf(className(array), {"Array", "Arguments", "Object"})) return false;
       auto it = flow.properties.find(id);
@@ -283,7 +290,8 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
     auto& args = f.natives.back().args;
     if (args.size() >= 2) scratch_.push_back(args[1]);
   } else if (!f.natives.empty() && !call.constructing &&
-      forward(flow, f.natives.back(), call.argc, call.receiver, call.thisArg, call.args)) {
+      forward(flow, f.natives.back(), call.argc, call.receiver, call.thisArg, call.args,
+              call.expanded)) {
     call.positional = true;
     f.natives.back().forwarded = true;
     scratch_.push_back(call.thisArg);

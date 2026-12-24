@@ -102,6 +102,7 @@ class Fields {
   std::unordered_map<string, size_t> positions_;
   Refs writers_;
   std::vector<uint64_t> children_;
+  std::unordered_map<size_t, ArgumentRange> arguments_;
  public:
   bool own = false;
   uint64_t length = unknownLength;
@@ -113,16 +114,28 @@ class Fields {
     } else {
       writers_[it->second] = ref;
       children_[it->second] = child;
+      arguments_.erase(it->second);
     }
     if (length != unknownLength) {
       auto i = indexKey(key);
       if (i != unknownLength) length = std::max(length, i + 1);
     }
   }
+  void argument(const string& key, const ArgumentRange& range) {
+    arguments_[positions_.at(key)] = range;
+  }
+  const ArgumentRange* argument(const string& key) const {
+    if (arguments_.empty()) return nullptr;
+    auto it = positions_.find(key);
+    if (it == positions_.end()) return nullptr;
+    auto arg = arguments_.find(it->second);
+    return arg == arguments_.end() ? nullptr : &arg->second;
+  }
   void erase(const string& key) {
     auto it = positions_.find(key);
     if (it == positions_.end()) return;
     writers_[it->second] = 0;
+    arguments_.erase(it->second);
     positions_.erase(it);
   }
   Ref get(const string& key) const {
@@ -144,6 +157,7 @@ class Fields {
         auto i = indexKey(item.first);
         if (i == unknownLength || i < n) return false;
         writers_[item.second] = 0;
+        arguments_.erase(item.second);
         return true;
       });
     }
@@ -155,8 +169,10 @@ class Fields {
     if (length != unknownLength) after.length = length + offset;
     each([&](auto& key, Ref ref, uint64_t child) {
       auto i = indexKey(key);
-      if (i == unknownLength) after.put(key, ref, child);
-      else if (int64_t(i) + offset >= 0) after.put(numericKey(i + offset), ref, child);
+      if (i != unknownLength && int64_t(i) + offset < 0) return;
+      auto dest = i == unknownLength ? key : numericKey(i + offset);
+      after.put(dest, ref, child);
+      if (auto a = argument(key)) after.argument(dest, *a);
     });
     *this = std::move(after);
   }
@@ -177,6 +193,7 @@ struct Boundary {
   uint32_t argc = 0;
   Ref thisArg = 0;
   Refs calls, args, literal;
+  std::shared_ptr<const ArgumentBytes> expanded;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
   bool applyLength = false;
@@ -208,6 +225,7 @@ struct Activation {
   uint32_t argc = 0;
   Ref asyncWriter = 0;
   Refs args, stack, called, partialCall;
+  std::shared_ptr<const ArgumentBytes> expanded;
   std::unordered_map<uint64_t, Ref> slots;
   Fields* mapped = nullptr;
   std::vector<Boundary> natives;
@@ -376,6 +394,16 @@ class Graph : public All {
   bool binary(const Event&, Flow&, Boundary&);
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
+  bool argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
+                     size_t count, Refs& inputs) {
+    auto& v = data.view;
+    access(node, count == 1 ? "read" : "read_range", data.object, v,
+           first * v.width, count * v.width);
+    return data.read(first, count, [&](uint64_t begin, uint64_t end, Ref writer) {
+      if (inputs.empty() || inputs.back() != writer) inputs.push_back(writer);
+      if (transfers_.contains(writer)) reads_[node].push_back({begin, end, writer});
+    });
+  }
   bool readBytes(Flow& flow, Ref node, const View& v, uint64_t start, uint64_t count,
                  Refs& inputs) {
     return flow.memory.stores[v.store].ranges(v.offset + start, count,

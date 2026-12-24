@@ -104,4 +104,31 @@ struct Access {
   uint64_t object, store, offset, bytes;
 };
 
+// apply materializes every argument before invoking the target. Keep the
+// intervals once, even if several formals share a single bulk writer.
+struct ArgumentBytes {
+  uint64_t object;
+  View view;
+  std::vector<ByteSource> ranges;
+  template<class Visit>
+  bool read(uint64_t index, uint64_t count, Visit visit) const {
+    auto first = view.offset + index * view.width;
+    auto last = first + count * view.width;
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), first,
+        [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
+    uint64_t covered = 0;
+    for (; it != ranges.end() && it->first < last; ++it) {
+      auto begin = std::max(first, it->first), end = std::min(last, it->last);
+      visit(begin, end, it->writer);
+      covered += end - begin;
+    }
+    return covered == last - first;
+  }
+};
+
+struct ArgumentRange {
+  std::shared_ptr<const ArgumentBytes> bytes;
+  size_t offset = 0;
+};
+
 }  // namespace ruyijs::bytecode::offline
