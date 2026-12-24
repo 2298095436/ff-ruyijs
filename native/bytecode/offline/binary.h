@@ -112,19 +112,40 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto& copy = transfers_[ref];
     copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.toWidth = targetWidth;
+    bool known = fields.own;
     fields.each([&](auto& key, Ref writer, uint64_t) {
       auto i = indexKey(key);
-      if (i < fields.length) copy.ranges.push_back({i, i+1, writer});
+      if (i >= fields.length) return;
+      copy.ranges.push_back({i, i+1, writer});
+      if (auto arg = fields.argument(key)) arraySources_[ref].emplace(i, *arg);
     });
     std::sort(copy.ranges.begin(), copy.ranges.end(),
               [](auto& a, auto& b) { return a.first < b.first; });
-    for (auto& range : copy.ranges) refs.push_back(range.writer);
-    return fields.own && copy.ranges.size() == fields.length;
+    auto it = arraySources_.find(ref);
+    for (auto& range : copy.ranges) {
+      if (it != arraySources_.end() && it->second.contains(range.first)) {
+        auto& arg = it->second.at(range.first);
+        if (!arg.bytes->read(arg.offset, 1, [&](uint64_t, uint64_t, Ref r) {
+              refs.push_back(r);
+            })) known = false;
+      } else refs.push_back(range.writer);
+    }
+    return known && copy.ranges.size() == fields.length;
   };
   auto write = [&](const View& to, uint64_t begin, uint64_t size) {
     memory.stores[to.store].write(to.offset + begin, size, ref);
     access(ref, "native_write", receiver, to, begin, size);
   };
+  if (call.initPacked && source && source->indexed && tagged(e.inputs, Tag::Undefined)) {
+    auto array = call.argument(1);
+    auto it = flow.properties.find(identity(array));
+    if (className(array) != "Array" || it == flow.properties.end() ||
+        source->bytes == unknownLength || source->length() != it->second.length) return false;
+    bool known = copyArray(it->second, source->width);
+    memory.stores[source->store].write(source->offset, source->bytes, ref);
+    access(ref, "native_write", src, *source, 0, source->bytes);
+    return finish("TypedArray.from", known);
+  }
   if (id && owner == "SubtleCrypto" && type == "Promise" &&
       (call.is("encrypt") || call.is("decrypt") || call.is("digest") || call.is("sign") ||
        call.is("deriveBits"))) {
@@ -293,6 +314,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     if (at > maxBytes / view->width || length > maxBytes / view->width ||
         !view->covers(at * view->width, length * view->width)) {
       transfers_.erase(ref);
+      arraySources_.erase(ref);
       return false;
     }
     write(*view, at * view->width, length * view->width);

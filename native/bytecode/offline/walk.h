@@ -54,10 +54,20 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
     if (begin < offset || end <= begin) continue;
     if (t.source) allocation(nodes_[writer].stream, t.source);
     auto& refs = select(writer);
+    auto args = arraySources_.find(writer);
     t.project(begin - offset, end - offset, dst.bytes, [&](uint64_t first, uint64_t last) {
       auto it = std::lower_bound(t.ranges.begin(), t.ranges.end(), first,
           [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
       for (; it != t.ranges.end() && it->first < last; ++it) {
+        if (args != arraySources_.end() && args->second.contains(it->first)) {
+          auto& arg = args->second.at(it->first);
+          allocation(nodes_[writer].stream, arg.bytes->view.store);
+          arg.bytes->read(arg.offset, 1, [&](uint64_t a, uint64_t b, Ref r) {
+            refs.push_back(r);
+            if (transfers_.contains(r)) pending.push_back({a, b, r});
+          });
+          continue;
+        }
         auto r = it->writer;
         refs.push_back(r);
         if (t.source && transfers_.contains(r))

@@ -86,7 +86,10 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     for (size_t i = 0; i < call.argc; ++i) {
       auto key = numericKey(start + i);
       auto child = identity(value(cur));
-      if (available(call.args[i]))
+      if (auto a = call.expanded.at(i)) {
+        fields.put(key, call.args[i]);
+        fields.argument(key, a);
+      } else if (available(call.args[i]))
         fields.put(key, call.argc == 1 ? call.node : call.args[i], child);
       else fields.erase(key);
     }
@@ -136,6 +139,12 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   auto ref = fields.get(key);
   auto child = fields.child(key);
   bool known = !fields.length || (ref && child == identity(e.inputs));
+  Refs refs{call.thisArg};
+  if (ref && known) {
+    if (auto a = fields.argument(key))
+      known = argumentBytes(call.node, *a->bytes, a->offset, 1, refs);
+    else refs.push_back(ref);
+  }
   if (fields.length) {
     if (call.is("shift")) fields.shift(-1);
     else {
@@ -143,8 +152,6 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
       --fields.length;
     }
   }
-  Refs refs{call.thisArg};
-  if (ref && known) refs.push_back(ref);
   summarized(call, call.is("pop") ? "Array.pop" : "Array.shift", refs,
              known ? Unknown::None : Unknown::NativeGap);
   return true;
@@ -205,18 +212,21 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     bool writable = (flags & write) || (!(flags & readOnly) && fields.get(key.key) &&
                                        fields.writable(key.key));
     if (!(flags & accessor) && !hasValue && fields.get(key.key)) {
+      if (!writable) flow.detachArgument(fields, key.key);
       fields.enumerable(key.key, enumerable);
       fields.writable(key.key, writable);
       summarized(call, "Object.defineProperty", Edges(call.args).first(3));
       return true;
     }
     if (!hasValue || !available(call.args[3])) {
+      flow.detachArgument(fields, key.key);
       fields.erase(key.key);
       fields.own = false;
       return false;
     }
     if (type == "Array" && lengthKey(key.key)) fields.truncate(arrayLength(call.argument(3)));
     fields.put(key.key, call.node, identity(call.argument(3)));
+    if (!writable) flow.detachArgument(fields, key.key);
     fields.enumerable(key.key, enumerable);
     fields.writable(key.key, writable);
     summarized(call, "Object.defineProperty", Edges(call.args).first(4));
@@ -346,11 +356,8 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         if (next.bytes != range.bytes || next.offset != range.offset + end - i) break;
         ++end;
       }
-      if (!argumentBytes(call.node, *range.bytes, range.offset, end - i, refs)) known = false;
-      if (i || end != call.argc) {
-        observedStores_[call.node].push_back(range.bytes->view.store);
-        accesses_.erase(call.node);
-      }
+      if (!argumentBytes(call.node, *range.bytes, range.offset, end - i, refs,
+                         !i && end == call.argc)) known = false;
       i = end;
     }
     summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
@@ -493,12 +500,14 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
   call.argc = load<uint32_t>(e.record.bytes.data() + 12);
   if (!call.constructing && !arrayMethod(call)) flow.observe(call.inputs, call.receiver);
   scratch_.clear();
-  if (!f.natives.empty() && f.natives.back().is("apply") && call.is("length") &&
-      elementWidth(className(call.receiver)) && identity(call.receiver) &&
-      identity(call.receiver) == identity(f.natives.back().argument(1))) {
-    call.applyLength = true;
-    auto& args = f.natives.back().args;
-    if (args.size() >= 2) scratch_.push_back(args[1]);
+  auto outer = f.natives.empty() ? nullptr : &f.natives.back();
+  auto id = identity(call.receiver);
+  if (outer && call.is("length") && elementWidth(className(call.receiver)) && id &&
+      ((outer->is("apply") && id == identity(outer->argument(1))) ||
+       (outer->is("join") && id == identity(outer->receiver)))) {
+    call.helperLength = true;
+    if (outer->is("join")) scratch_.push_back(outer->thisArg);
+    else if (outer->args.size() >= 2) scratch_.push_back(outer->args[1]);
   } else if (!f.natives.empty() && !call.constructing &&
       forward(flow, f.natives.back(), call.argc, call.receiver, call.thisArg, call.args,
               call.expanded)) {
@@ -519,21 +528,26 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.positional = true;
       call.thisArg = inputs[1];
       call.args.assign(inputs.begin() + 2, inputs.begin() + 2 + call.argc);
-      // The 28-unit CopyDataPropertiesUnfiltered name is longer than
-      // kPreview. Require the matching GetIntrinsic at the call site too.
+      // Some self-hosted intrinsics exceed kPreview. Check the GetIntrinsic
+      // at the call site, full length and both previews together.
       if (op.name == "CallIgnoresRv" && available(inputs[0]) &&
           tagged(call.receiver, Tag::Undefined) && (call.argc == 2 || call.argc == 3)) {
         auto& callee = nodes_[inputs[0]];
         if (!callee.native && callee.frame == n.frame &&
             e.stream->dict[e.frame->entry->code[callee.pc]].name == "GetIntrinsic") {
           auto atom = e.frame->entry->atom(callee.pc);
-          constexpr string_view name = "CopyDataPropertiesUnfiltered";
-          bool spread = call.argc == 2 && tagged(atom, Tag::String) &&
-                        load<uint32_t>(atom.data()+1) == name.size() && atom[5] == kPreview;
-          for (size_t i = 0; spread && i < kPreview; ++i)
-            spread = load<uint16_t>(atom.data()+6+2*i) == uint8_t(name[i]);
-          call.copyProperties = (spread || (call.argc == 3 && call.is("CopyDataProperties"))) &&
-              std::equal(atom.begin(), atom.end(), call.name.begin(), call.name.end());
+          if (std::equal(atom.begin(), atom.end(), call.name.begin(), call.name.end())) {
+            auto intrinsic = [&](string_view name) {
+              if (call.argc != 2 || !tagged(atom, Tag::String) ||
+                  load<uint32_t>(atom.data()+1) != name.size() || atom[5] != kPreview) return false;
+              for (size_t i = 0; i < kPreview; ++i)
+                if (load<uint16_t>(atom.data()+6+2*i) != uint8_t(name[i])) return false;
+              return true;
+            };
+            call.copyProperties = intrinsic("CopyDataPropertiesUnfiltered") ||
+                                  (call.argc == 3 && call.is("CopyDataProperties"));
+            call.initPacked = (e.frame->entry->flags & 1) && intrinsic("TypedArrayInitFromPackedArray");
+          }
         }
       }
     }
@@ -577,7 +591,7 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
     extend(ref, call.calls);
     save(node, e.record.flags ? e.inputs : Bytes{}, call.name);
   }
-  bool include = !call.applyLength;
+  bool include = !call.helperLength;
   f.natives.pop_back();
   if (ref && include && (f.last || !f.natives.empty())) f.observeReturn(ref);
 }

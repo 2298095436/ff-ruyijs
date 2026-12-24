@@ -120,6 +120,7 @@ class Fields {
   std::vector<uint64_t> children_;
   struct Attributes {
     bool enumerable = true, writable = true;
+    bool mapped = false;
   };
   std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
@@ -168,6 +169,13 @@ class Fields {
   }
   void writable(const string& key, bool value) {
     attributes_[positions_.at(key)].writable = value;
+  }
+  bool mapped(const string& key) const {
+    auto it = positions_.find(key);
+    return it != positions_.end() && attributes_[it->second].mapped;
+  }
+  void mapped(const string& key, bool active) {
+    attributes_[positions_.at(key)].mapped = active;
   }
   void argument(const string& key, const ArgumentRange& range) {
     arguments_[positions_.at(key)] = range;
@@ -254,7 +262,7 @@ struct Boundary {
   ExpandedArguments expanded;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
-  bool applyLength = false, copyProperties = false;
+  bool helperLength = false, copyProperties = false, initPacked = false;
 
   bool is(string_view label) const { return named(name, label); }
   Bytes argument(size_t i) const {
@@ -305,6 +313,18 @@ struct Flow {
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
+  // Deleting a mapped index or making it read-only ends the alias. The
+  // formal keeps its last value even if the property is created again.
+  void detachArgument(Fields& fields, const string& key) {
+    if (!fields.mapped(key)) return;
+    fields.mapped(key, false);
+    for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+      if (it->mapped != &fields) continue;
+      // Untouched typed arguments already have a byte snapshot in expanded.
+      if (!fields.argument(key)) it->slots[argumentSlot | indexKey(key)] = fields.get(key);
+      break;
+    }
+  }
   bool spreadArgs(const Activation& caller, uint32_t argc, Ref& receiver,
                   Refs& args, ExpandedArguments& expanded) const {
     auto it = properties.find(caller.spreadArray);
@@ -324,9 +344,9 @@ struct Flow {
     receiver = caller.spreadReceiver;
     return true;
   }
-  template<class ReadView>
+  template<class ReadView, class ReadArgument>
   bool collect(Observations& inputs, uint64_t id, bool arrayOnly,
-               const PropertyList* filter, ReadView readView) const {
+               const PropertyList* filter, ReadView readView, ReadArgument readArgument) const {
     bool known = true;
     std::vector<uint64_t> pending{id};
     std::unordered_set<uint64_t> seen;
@@ -364,7 +384,9 @@ struct Flow {
           // A JSON property list includes specified non-enumerable fields.
           if (filter->complete && !filter->names.contains(key)) return;
         } else if (!fields.enumerable(key)) return;
-        if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
+        if (auto a = fields.argument(key)) {
+          if (!readArgument(*a)) known = false;
+        } else if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
         if (child) pending.push_back(child);
       });
       if (fields.length != unknownLength && count != fields.length) known = false;
@@ -408,6 +430,8 @@ class Graph : public All {
   std::unordered_map<Ref, string_view> summaries_;
   std::unordered_map<Ref, Access> accesses_;
   std::unordered_map<Ref, Transfer> transfers_;
+  // Array slots materialized by apply may each refer to different snapshots.
+  std::unordered_map<Ref, std::map<uint64_t, ArgumentRange>> arraySources_;
   std::map<std::pair<uint32_t, uint64_t>, Ref> allocations_;
   std::unordered_map<Ref, std::vector<ByteSource>> reads_;
   std::unordered_map<Ref, std::vector<uint64_t>> observedStores_;
@@ -508,6 +532,12 @@ class Graph : public All {
       for (auto ref : refs)
         if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
       return known;
+    }, [&](const ArgumentRange& arg) {
+      Refs refs;
+      bool known = argumentBytes(node, *arg.bytes, arg.offset, 1, refs, false);
+      for (auto ref : refs)
+        if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
+      return known;
     });
   }
   void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
@@ -516,10 +546,15 @@ class Graph : public All {
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
   bool argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
-                     size_t count, Refs& inputs) {
+                     size_t count, Refs& inputs, bool singleAccess = true) {
     auto& v = data.view;
-    access(node, count == 1 ? "read" : "read_range", data.object, v,
-           first * v.width, count * v.width);
+    if (singleAccess)
+      access(node, count == 1 ? "read" : "read_range", data.object, v,
+             first * v.width, count * v.width);
+    else {
+      auto& stores = observedStores_[node];
+      if (stores.empty() || stores.back() != v.store) stores.push_back(v.store);
+    }
     return data.read(first, count, [&](uint64_t begin, uint64_t end, Ref writer) {
       if (inputs.empty() || inputs.back() != writer) inputs.push_back(writer);
       if (transfers_.contains(writer)) reads_[node].push_back({begin, end, writer});

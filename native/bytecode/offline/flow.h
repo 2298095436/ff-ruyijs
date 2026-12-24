@@ -106,6 +106,7 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         fields = {};
         fields.own = f.direct;
         size_t off = op == "Rest" ? formals - 1 : 0;
+        bool mapped = op == "Arguments" && (info.entry->flags & 2);
         if (op == "Rest") fields.length = f.args.size() > off ? f.args.size() - off : 0;
         for (size_t i = off; i < f.args.size(); ++i) {
           if (!available(f.args[i])) continue;
@@ -113,8 +114,9 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           auto range = f.expanded.at(i);
           fields.put(key, f.args[i], range ? 0 : identity(valuesOf(nodes_[f.args[i]])));
           if (range) fields.argument(key, range);
+          if (mapped && i < formals) fields.mapped(key, true);
         }
-        if (op == "Arguments" && (info.entry->flags & 2)) f.mapped = &fields;
+        if (mapped) f.mapped = &fields;
       }
     }
     auto& field = mutation.field;
@@ -147,8 +149,11 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         break;
       }
       case Mutation::Delete:
-        if (!field.truncatedLength && e.inputs.size() == 1 && tagged(e.inputs, Tag::True))
-          flow.properties[field.object].erase(field.key);
+        if (!field.truncatedLength && e.inputs.size() == 1 && tagged(e.inputs, Tag::True)) {
+          auto& fields = flow.properties[field.object];
+          flow.detachArgument(fields, field.key);
+          fields.erase(field.key);
+        }
         break;
       case Mutation::None: break;
     }
@@ -187,8 +192,10 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       bool arg = op != "GetLocal";
       if (op == "GetArg" && f.mapped) {
         auto key = numericKey(num);
-        producer = f.mapped->get(key);
-        if (auto range = f.mapped->argument(key)) expanded = *range;
+        if (f.mapped->mapped(key)) {
+          producer = f.mapped->get(key);
+          if (auto range = f.mapped->argument(key)) expanded = *range;
+        }
       }
       if (!producer) {
         auto slot = f.slots.find(num | (arg ? argumentSlot : 0));
@@ -319,7 +326,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     f.slots[num | (op == "SetArg" ? argumentSlot : 0)] = f.last;
     if (op == "SetArg" && f.mapped) {
       auto key = numericKey(num);
-      if (f.mapped->get(key)) f.mapped->put(key, f.last, identity(e.inputs));
+      if (f.mapped->mapped(key)) f.mapped->put(key, f.last, identity(e.inputs));
     }
   } else if (completeString(atom) && oneOf(op, {"SetGName", "StrictSetGName", "SetName",
                                                 "StrictSetName", "InitGLexical"})) {

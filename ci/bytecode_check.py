@@ -437,6 +437,17 @@ class BytecodeTests(unittest.TestCase):
             ("(a,b){'use strict'; arguments[0]=b; return a}", "(42,42)", [0]),
             ("(a,b){a=b; return arguments[0]}", "(42,42)", [1]),
             ("(a,b){'use strict'; a=b; return arguments[0]}", "(42,42)", [0]),
+            ("(a,b){arguments[1]=a;delete arguments[1];return b}", ".apply(null,[42,42])", [0]),
+            ("(a,b){arguments[1]=a;delete arguments[1];arguments[1]=42;return b}",
+             ".call(null,42,42)", [0]),
+            ("(a,b){delete arguments[1];arguments[1]=a;b=42;return arguments[1]}",
+             ".call(null,42,42)", [0]),
+            ("(a,b){Object.defineProperty(arguments,1,{writable:false});b=a;return arguments[1]}",
+             ".apply(null,[42,42])", [1]),
+            ("(a,b){Object.defineProperty(arguments,1,{value:a,writable:false});return b}",
+             ".apply(null,[42,42])", [0]),
+            ("(a,b){delete arguments[1];arguments[1]=a;return b}",
+             ".apply(null,new Uint8Array([42,42]))", [1]),
             ("(a,...rest){return rest[0]}", "(42,42)", [1]),
             ("(a,b){return a+b}", "(...[21,21])", [0, 1]),
         ]
@@ -447,6 +458,17 @@ class BytecodeTests(unittest.TestCase):
             graph = Analysis(Trace(path))
             args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
+    def test_missing_formal_is_not_mapped(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertTrue(ctx.eval("""
+                function f(a,b) { arguments[1]=a; return b===undefined }
+                f.call(null,42)
+            """, filename=ROOT))
+        graph = Analysis(Trace(self.path))
+        missing = [n for n in graph.nodes.values() if n.op == "GetArg"][-1]
+        self.assertEqual(missing.opaque, "unmodeled_frame_input")
+        self.assertFalse(missing.deps)
 
     def test_indirect_call_slots(self):
         cases = (
@@ -514,6 +536,33 @@ class BytecodeTests(unittest.TestCase):
             read, = [r for r in g.slice() if r.get("memory", {}).get("kind") == "read"]
             self.assertEqual((read["memory"]["offset"], read["memory"]["bytes"]), (2, 2))
             self.assertNotIn("unknown", read)
+
+    def test_typed_argument_snapshots(self):
+        cases = [
+            ("r.pop()", 1), ("r.shift()", 0), ("r.slice(1).join('')", 1),
+            ("JSON.stringify(r.slice(1))", 1), ("JSON.stringify(r.slice(0,1))", 0),
+            ("JSON.stringify({...r},['1'])", 1),
+            ("Array.of.apply(null,r).pop()", 1),
+            ("new Uint8Array(r)[1]", 1), ("new Uint8Array(r.slice(1))[0]", 1),
+            ("Uint16Array.from(r)[0]", 0),
+            ("(()=>{let v=[];v.push.apply(v,r);return v.pop()})()", 1),
+            ("(()=>{let v=new Uint16Array(2);v.set(r);return v[1]})()", 1),
+        ]
+        for i, (expr, slot) in enumerate(cases):
+            path = self.directory / f"snapshot-{i}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""
+                    const bytes=new Uint8Array([42,42,42,42]);
+                    function f(...r) {
+                      bytes.fill(43);
+                      return """ + expr + """
+                    }
+                    f.apply(null,new Uint16Array(bytes.buffer))
+                """, filename=ROOT)
+            graph = Analysis(Trace(path))
+            src = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values in ((42,), (43,))]
+            self.assertEqual(len(src), 5)
+            self.assertEqual(graph.taint(sources=src)["reached"], src[slot*2:slot*2+2], expr)
 
     def test_frame_gap_reasons(self):
         with self.record(OBJECT_IDS=1) as ctx:
@@ -695,6 +744,9 @@ class BytecodeTests(unittest.TestCase):
             ("let z=new Uint8Array([a,b]);z.sort();return z[0]", [0, 1]),
             ("let z=new Uint8Array(8);z[7]=a;x[7]=b;return new Uint8Array(z.subarray(0,2).buffer)[7]", [0]),
             ("return new Uint8Array([a,b])[0]", [0]),
+            ("return Uint8Array.from([a,b])[1]", [1]),
+            ("return new Uint8Array(Uint16Array.from([a,b]).buffer)[1]", [0]),
+            ("return Array.prototype.join.call(new Uint8Array([a,b]).subarray(1))", [1]),
             ("let z=new Uint8Array([a,b]);z[1]=a;return z[1]", [0]),
             ("let z=new Uint8Array([a,b]),t=new Uint8Array(z);t[0]=b;return t[0]", [1]),
             ("let z=new Uint8Array([a,b]),t=z.slice();t.fill(b);return t[1]", [1]),
@@ -733,7 +785,10 @@ class BytecodeTests(unittest.TestCase):
             args = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values in ((41,), (42,))]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
             mem = [r["memory"] for r in graph.slice() if "memory" in r]
-            self.assertTrue(any(x["kind"] == "read" for x in mem), body)
+            self.assertTrue(any(x["kind"] in ("read", "read_range") for x in mem), body)
+            if ".from(" in body:
+                init, = [r for r in graph.slice() if r.get("summary") == "TypedArray.from"]
+                self.assertEqual(init["memory"]["kind"], "native_write")
             if i == 0:
                 self.assertEqual([(x["offset"], x["bytes"]) for x in mem if x["kind"] == "write"],
                                  [(2, 1), (3, 1)])
