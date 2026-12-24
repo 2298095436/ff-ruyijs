@@ -81,6 +81,7 @@ inline uint64_t arrayLength(Bytes value) {
 struct Field {
   uint64_t object = 0;
   string key;
+  uint32_t truncatedLength = 0;
 };
 
 inline Field keyOf(uint64_t object, Bytes atom) {
@@ -89,6 +90,12 @@ inline Field keyOf(uint64_t object, Bytes atom) {
   if (number(atom, n) && std::trunc(n) == n && std::abs(n) < 9007199254740992.0)
     return {object, numericKey(int64_t(n))};
   return {};
+}
+
+inline Field observedKey(uint64_t object, Bytes atom) {
+  if (tagged(atom, Tag::String) && !completeString(atom))
+    return {object, stringKey(atom), load<uint32_t>(atom.data() + 1)};
+  return keyOf(object, atom);
 }
 
 inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
@@ -102,7 +109,7 @@ inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
     if (!cur.left()) return {};
     atom = value(cur);
   }
-  return keyOf(object, atom);
+  return observedKey(object, atom);
 }
 
 // Keep insertion order for native arguments. A property delete removes a
@@ -117,6 +124,19 @@ class Fields {
   std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
  public:
+  // A preview can rule out a key, but cannot identify the last writer.
+  // Keep colliding writes separate from exact fields and from one another.
+  struct Partial {
+    string prefix;
+    uint32_t length;
+    Ref writer;
+    uint64_t child;
+    bool enumerable = true;
+    bool matches(const string& key, size_t units) const {
+      return length == units && (key.starts_with(prefix) || prefix.starts_with(key));
+    }
+  };
+  std::vector<Partial> partial;
   bool own = false;
   uint64_t length = unknownLength;
   void put(const string& key, Ref ref, uint64_t child = 0) {
@@ -193,6 +213,7 @@ class Fields {
   }
   void shift(int64_t offset, bool reverse = false) {
     Fields after;
+    after.partial = std::move(partial);
     after.own = own;
     if (length != unknownLength) after.length = length + offset;
     each([&](auto& key, Ref ref, uint64_t child) {
@@ -214,6 +235,8 @@ struct Observations {
   void include(const Fields& fields) {
     for (auto ref : fields.writers())
       if (ref && seen.insert(ref).second) writes.push_back(ref);
+    for (auto& p : fields.partial)
+      if (seen.insert(p.writer).second) writes.push_back(p.writer);
   }
 };
 
@@ -321,6 +344,16 @@ struct Flow {
       }
       auto& fields = it->second;
       if (!fields.own && !typed) known = false;
+      if (fields.length == unknownLength && !arrayOnly) {
+        for (auto& p : fields.partial) {
+          if (!filter && !p.enumerable) continue;
+          if (filter && filter->complete && std::none_of(filter->names.begin(), filter->names.end(),
+              [&](const string& key) { return p.matches(key, key.size() / 2); })) continue;
+          if (inputs.seen.insert(p.writer).second) inputs.writes.push_back(p.writer);
+          if (p.child) pending.push_back(p.child);
+          known = false;
+        }
+      }
       size_t count = 0;
       fields.each([&](auto& key, Ref ref, uint64_t child) {
         if (fields.length != unknownLength || arrayOnly) {
@@ -532,7 +565,7 @@ class Graph : public All {
     auto prior = [&](Ref r) { return available(r) && nodes_[r].index < start; };
     for (size_t i = entering ? frames.size()-1 : 0; i < frames.size(); ++i) {
       auto& f = frames[i];
-      if (!f.forwarded && !f.spread) continue;
+      if (!f.forwarded && !f.spread && f.gap != Unknown::NativeGap) continue;
       auto id = s.frames[i].id;
       if (prior(f.receiver)) s.cutArguments[id].push_back(receiverSlot);
       for (size_t k = 0; k < f.args.size(); ++k)

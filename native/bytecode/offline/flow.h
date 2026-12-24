@@ -122,6 +122,12 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
       case Mutation::Write: {
+        if (field.truncatedLength) {
+          auto& fields = flow.properties[field.object];
+          fields.partial.push_back({field.key, field.truncatedLength, f.last, mutation.child,
+                                    op != "InitHiddenProp" && op != "InitHiddenElem"});
+          break;
+        }
         if (auto v = flow.memory.find(field.object); mutation.indexedView && v) {
           auto i = indexKey(field.key);
           if (i != unknownLength) {
@@ -141,7 +147,7 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         break;
       }
       case Mutation::Delete:
-        if (e.inputs.size() == 1 && tagged(e.inputs, Tag::True))
+        if (!field.truncatedLength && e.inputs.size() == 1 && tagged(e.inputs, Tag::True))
           flow.properties[field.object].erase(field.key);
         break;
       case Mutation::None: break;
@@ -260,7 +266,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   } else if (op == "GetProp" || op == "GetElem") {
     auto key = property(e, num, atom);
     auto v = flow.memory.find(key.object);
-    auto i = v ? indexKey(key.key) : unknownLength;
+    auto i = v && !key.truncatedLength ? indexKey(key.key) : unknownLength;
     if (v && i != unknownLength && i < v->length() && v->covers(i * v->width, v->width) &&
         elementWidth(className(e.inputs))) {
       auto start = i * v->width;
@@ -269,7 +275,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       if (!known && unknown == Unknown::None) unknown = Unknown::NativeGap;
     } else {
       auto it = flow.properties.find(key.object);
-      auto producer = it == flow.properties.end() ? 0 : it->second.get(key.key);
+      auto producer = it == flow.properties.end() || key.truncatedLength ? 0 : it->second.get(key.key);
       if (auto a = producer ? it->second.argument(key.key) : nullptr) {
         if (!argumentBytes(Ref(nodes_.size()), *a->bytes, a->offset, 1, inputs))
           unknown = Unknown::NativeGap;
@@ -277,6 +283,18 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         if (producer) inputs.push_back(producer);
         if (unknown == Unknown::None)
           unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
+        if (it != flow.properties.end()) {
+          auto length = key.truncatedLength ? key.truncatedLength : key.key.size() / 2;
+          for (auto& p : it->second.partial)
+            if (p.writer > producer && p.matches(key.key, length)) {
+              inputs.push_back(p.writer);
+              if (unknown == Unknown::None) unknown = Unknown::Observed;
+            }
+          if (key.truncatedLength && key.truncatedLength <= kPreview)
+            it->second.each([&](const string& name, Ref ref, uint64_t) {
+              if (name.size() / 2 == length && name.starts_with(key.key)) inputs.push_back(ref);
+            });
+        }
       }
     }
   } else if (oneOf(op, {"GetPropSuper", "GetElemSuper", "GetAliasedDebugVar", "GetImport",
@@ -315,11 +333,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     auto field = property(e, num, atom);
     if (className(e.inputs) == "Arguments") f.argumentsModified = true;
     if (!field.object && identity(e.inputs)) {
-      // A missing or truncated key cannot prove the object is complete.
-      // A dynamic key may also have overwritten a previously observed key.
-      auto& fields = flow.properties[identity(e.inputs)];
-      if (op.find("Elem") != string::npos && op != "InitElemArray") fields = {};
-      fields.own = false;
+      flow.properties[identity(e.inputs)].own = false;
     }
     if (field.object) {
       mutation = {op.find("Del") == string::npos ? Mutation::Write : Mutation::Delete,
@@ -329,7 +343,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         Bytes last;
         while (cur.left()) last = value(cur);
         mutation.child = identity(last);
-        mutation.length = lengthKey(mutation.field.key) ? arrayLength(last) : unknownLength;
+        mutation.length = !mutation.field.truncatedLength && lengthKey(mutation.field.key)
+                              ? arrayLength(last) : unknownLength;
         mutation.indexedView = elementWidth(className(e.inputs)) != 0;
       }
       if (op.starts_with("Init") && !inputs.empty()) {

@@ -364,6 +364,11 @@ class BytecodeTests(unittest.TestCase):
             ("let v=new Uint8Array([a,b]);return JSON.stringify([v.subarray(0,1),v.subarray(1)])",
              '[{"0":42},{"0":42}]', [0, 1]),
             ("return [a,b].pop()", 42, [1]),
+            ("return Array.of(a,b).pop()", 42, [1]),
+            ("return Array.of(b).join('-')", "42", [1]),
+            ("return [a,b].slice(-1).join('')", "42", [1]),
+            ("let v=[a,b];let s=v.slice(0,1);v[0]=b;return s.pop()", 42, [0]),
+            ("return String.fromCharCode(b).charCodeAt(0,a)", 42, [1]),
             ("let v=[a,b];v.reverse();return v.pop()", 42, [0]),
             ("let v=[a,b];v.reverse().pop();return v.join('')", "42", [1]),
             ("return [a].join(b)", "42", [0]),
@@ -397,6 +402,34 @@ class BytecodeTests(unittest.TestCase):
         summary, = [r for r in graph.nodes.values() if r.summary == "JSON.stringify"]
         self.assertEqual(summary.opaque, "native_gap")
 
+    def test_partial_property_names(self):
+        # The two names share the full preview and length. Neither can
+        # prove that a previous candidate was overwritten.
+        prefix = "abcdefghijklmnopqrstuvwx"
+        cases = [
+            ("let o={x:a,[k]:b};return JSON.stringify(o)", [0, 1], "native_gap"),
+            ("let o={x:a,[k]:b};return JSON.stringify(o,['x'])", [0], ""),
+            ("let o={x:a,[k]:b};return o.x", [0], ""),
+            ("let o={[k]:a,[j]:b};return o[k]", [0, 1], "heap read"),
+            ("let o={[k]:a,[k+'x']:b};return o[k]", [0], "heap read"),
+            ("let o={[k]:a,[j]:b};delete o[k];return o[j]", [0, 1], "heap read"),
+            ("let o={[k]:{x:a},y:b};return JSON.stringify({...o})", [0, 1], "native_gap"),
+            ("let o={x:a};Object.assign(o,{[k]:b});return o[k]", [1], "heap read"),
+            ("let o={x:a};Object.defineProperty(o,k,{value:b,enumerable:true});"
+             "return JSON.stringify(o)", [0, 1], "native_gap"),
+        ]
+        for i, (body, expected, reason) in enumerate(cases):
+            path = self.directory / f"partial-{i}"
+            with self.subTest(body=body), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval(f"function f(a,b){{const k='{prefix}A',j='{prefix}B';{body}}} f(41,42)",
+                         filename=ROOT)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in expected], body)
+            rows = [r for r in graph.slice() if r.get("summary") == "JSON.stringify" or
+                    r["op"] in ("GetElem", "GetProp")]
+            self.assertEqual(rows[-1].get("unknown", ""), reason, body)
+
     def test_arguments_and_rest(self):
         cases = [
             ("(a,b){return arguments[1]}", "(42,42)", [1]),
@@ -419,6 +452,9 @@ class BytecodeTests(unittest.TestCase):
         cases = (
             ("function f(x,y){return y} f.call(42,42,42)", [2]),
             ("function f(x,y){return y} f.apply(42,[42,42])", [2]),
+            ("function f(x,y){return y} f.apply(42,Array.of(42,42))", [2]),
+            ("function f(x,y){return y} f.apply(42,[42,42,42].slice(1))", [3]),
+            ("function f(x){'use strict';return this} f.apply(42,[42].slice())", [0]),
             ("function f(x,y){return y} f(...[42,42])", [1]),
             ("function f(x,y){return y} f.call(...[42,42,42])", [2]),
             ("function f(x,y){return y} f.apply(...[42,[42,42]])", [2]),
@@ -545,6 +581,23 @@ class BytecodeTests(unittest.TestCase):
                             self.assertEqual(cut.nodes[r.index].opaque, "window input", (name, start, r))
                             self.assertFalse(cut.nodes[r.index].deps)
                     self.assertEqual(cut.nodes[missing.index].opaque, "unmodeled_frame_input")
+
+    def test_receiver_without_container_identity(self):
+        with self.record(OBJECT_IDS=0) as ctx:
+            self.assertEqual(ctx.eval("""
+                function f(x){'use strict';return this+x}
+                const args=[42];f.apply(41,args)
+            """, filename=ROOT), 83)
+        g = Analysis(Trace(self.path))
+        this, arg = [n for n in g.nodes.values() if n.op in ("FunctionThis", "GetArg")]
+        self.assertFalse(this.opaque)
+        self.assertEqual(g.nodes[this.deps[0]].values, (41,))
+        self.assertEqual(arg.opaque, "native_gap")
+        idx = Index(self.path)
+        idx.build()
+        part = Analysis(idx.trace(first=this.index))
+        self.assertEqual(part.nodes[this.index].opaque, "window input")
+        self.assertEqual(part.nodes[arg.index].opaque, "native_gap")
 
     def test_callback_is_not_a_cut_argument(self):
         with self.record(OBJECT_IDS=1) as ctx:
