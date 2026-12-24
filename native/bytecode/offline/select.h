@@ -125,6 +125,79 @@ struct WindowReferences {
   }
 };
 
+// A long-running callee may already be active at the warm-up checkpoint.
+// Use monotone stream ids to revisit just the stride containing its entry
+// and one preceding stride, without replaying the intervening function body.
+inline void Index::recoverArguments(File& file, Trace& t, Stream& s, uint32_t priorId) {
+  std::set<uint32_t> parents;
+  for (auto& n : s.natives) parents.insert(n.frame);
+  std::map<uint32_t, Frame*> targets;
+  for (auto& f : s.frames)
+    if (f.id <= priorId && f.caller && (parents.contains(f.caller) || h_.version == 1))
+      targets.emplace(f.id, &f);
+  if (targets.empty()) return;
+  std::vector<const BlockRow*> checkpoints;
+  for (auto& r : rows_)
+    if (r.block.stream == s.id && r.state != UINT64_MAX) checkpoints.push_back(&r);
+  auto lastId = [&](const BlockRow* row) {
+    Cursor c(Bytes(states_).subspan(row->state));
+    return c.get<uint32_t>();
+  };
+  auto frames = std::move(s.frames);
+  auto natives = std::move(s.natives);
+  auto args = s.args;
+  auto ops = s.ops;
+  auto last = s.lastId;
+  std::array<uint8_t, kBlockBytes> buffer;
+  while (!targets.empty()) {
+    auto stop = std::lower_bound(checkpoints.begin(), checkpoints.end(), targets.begin()->first,
+        [&](auto r, uint32_t id) { return lastId(r) < id; });
+    require(stop != checkpoints.end() && stop != checkpoints.begin(), "missing entry checkpoint");
+    auto begin = *(stop - std::min<ptrdiff_t>(stop - checkpoints.begin(), 2));
+    s.frames.clear();
+    s.natives.clear();
+    Cursor checkpoint(Bytes(states_).subspan(begin->state));
+    restore(s, checkpoint);
+    Graph context(t, UINT32_MAX - 1);
+    context.start(t, s);
+    auto limit = lastId(*stop);
+    for (auto r = begin; r != *stop && !targets.empty() && targets.begin()->first <= limit; ++r) {
+      if (r->block.stream != s.id) continue;
+      file.seek(r->offset);
+      auto b = file.get<Block>();
+      require(!std::memcmp(&b, &r->block, sizeof(b)), "index block mismatch");
+      file.read(buffer.data(), b.bytes);
+      s.ops = r->ops;
+      auto index = r->events;
+      Cursor block({buffer.data(), b.bytes});
+      while (block.left()) {
+        auto rec = Record::next(block);
+        if (!rec.event()) continue;
+        Event e{rec, ++index, &s};
+        t.decode(e);
+        context.record(e);
+        if (rec.kind == Kind::Enter && e.frame->id == targets.begin()->first) {
+          auto& prior = *targets.begin()->second;
+          require(prior.script == e.frame->script && prior.caller == e.frame->caller,
+                  "inconsistent entry checkpoint");
+          prior.argc = e.frame->argc;
+          prior.direct = e.frame->direct;
+          context.noteCut(s, index, true);
+          targets.erase(targets.begin());
+          if (targets.empty() || targets.begin()->first > limit) break;
+        }
+        if (rec.kind == Kind::Leave) s.frames.pop_back();
+      }
+    }
+    require(targets.empty() || targets.begin()->first > limit, "missing frame entry");
+  }
+  s.frames = std::move(frames);
+  s.natives = std::move(natives);
+  s.args = args;
+  s.ops = ops;
+  s.lastId = last;
+}
+
 // Each restart stack is scoped to a single stream. File event ids are
 // global, so reset the counter from the directory even after skipping
 // interleaved blocks. The visitor receives no warm-up events.
@@ -150,7 +223,7 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
   }
   Cursor state(Bytes(states_).subspan(begin->state));
   restore(s, state);
-  Data{}.swap(states_);
+  auto priorId = s.lastId;
   t.window = s.id;
   t.status = "reading";
   WindowReferences refs;
@@ -190,6 +263,8 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
         started = true;
         first = index;
         if (s.frames.empty()) context.reset();
+        if (context && priorId) recoverArguments(file, t, s, priorId);
+        Data{}.swap(states_);
         if (context) context->noteCut(s, first, false);
         for (auto& f : s.frames) refs.frame(f);
         out.start(t, s);

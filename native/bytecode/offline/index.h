@@ -234,6 +234,7 @@ class Index {
   FileId opened_;
   Data states_, metrics_;
   std::vector<BlockRow> rows_;
+  void recoverArguments(File&, Trace&, Stream&, uint32_t);
 
   void verifyCopy(File& input, uint64_t expected) const {
     // v1 has no payload checksum. Its remaining portable identity is the

@@ -546,6 +546,37 @@ class BytecodeTests(unittest.TestCase):
                 self.assertEqual(part.nodes[i].opaque, "window input")
                 self.assertTrue(g.nodes[i].deps)
 
+    def test_forwarded_slots_across_checkpoints(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                function run(x, missing) {
+                    'use strict';
+                    for (let i=0;i<12000;++i) {}
+                    return this + x + (missing === undefined);
+                }
+                run.apply(1, [41]);
+                run.call(1, 41);
+                JSON.stringify(42, function replace(k, v) {
+                    for (let i=0;i<12000;++i) {}
+                    return v;
+                })
+            """, filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        whole = Analysis(Trace(self.path))
+        slots = [n for n in whole.nodes.values() if n.op in ("FunctionThis", "GetArg", "GetFrameArg")]
+        self.assertEqual(len(slots), 7)
+        reasons = ["window input", "window input", "unmodeled_frame_input"] * 2 + ["native_gap"]
+        for slot, reason in zip(slots, reasons):
+            query = dict(first=slot.index, last=slot.index + 1)
+            path = self.directory / f"late-{slot.index}.rbw"
+            index.extract(path, **query)
+            for trace in (index.trace(**query), Trace(path)):
+                part = Analysis(trace)
+                self.assertEqual(bool(slot.deps), reason == "window input")
+                self.assertEqual(part.nodes[slot.index].opaque, reason)
+                self.assertFalse(part.nodes[slot.index].deps)
+
     def test_backing_store(self):
         cases = (
             ("x[0]=a; x[1]=b; return y[0]", [0, 1]),
