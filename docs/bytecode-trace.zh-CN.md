@@ -123,8 +123,18 @@ python -m ruyijs.bytecode slice "$WORK/part.rbw" --fold > "$WORK/part.jsonl"
 
 **窗口边界会影响依赖。** `--sink` 和 `--input` 始终使用原事件编号，必须落在窗口内的 op 或 native 上。
 省略 sink 时取窗口中最后一次成功返回的指令。没有成功返回时，窗口取最后一个图节点。
-窗口外的栈或帧输入标为 `window input`，截断的结果可能标为 `window result unavailable`。
-堆读取、环境和原生调用仍按观测能力标注 `unknown`。若要沿函数实参追到调用方，请将范围扩大到父帧。
+可按切片行的 `unknown` 决定下一步。单看文件是不是窗口，无法判断输入是否被截掉。
+
+| 标记 | 含义和处理 |
+| --- | --- |
+| `window input` | 需要窗口起点前的栈操作数、已在执行的帧槽或被截断的调用实参。向前包含调用位置及其实参求值后复查 |
+| `window result unavailable` | 选区结束时操作尚无结果。向后包含结果或异常事件 |
+| `unmodeled_frame_input` | 当前帧没有可连接的生产者，例如无调用者的入口、缺省形参或没有观察到赋值的返回槽。仅扩大窗口不能保证补全 |
+| `native_gap` | 经过原生边界，缺少明确的回调参数、内存写入或完整的对象状态等证据。先看该节点的输入和摘要 |
+| `native boundary` | 未专门建模的原生调用。保留实参、观察到的字段以及 JS 回调返回等可能依赖 |
+
+堆读取、环境和动态名称仍有各自的标记。一行可以同时有输入边和 `unknown`。
+当窗口恰好切进旧录制的原生调用时，检查点只有调用编号，无法查明具体的转发方式。
 
 ```python
 from ruyijs.bytecode import Analysis, Index
@@ -144,7 +154,8 @@ for row in graph.slice(fold=True):
 
 ### 索引和导出格式
 
-- [RUYIDX v1](../native/bytecode/offline/index.h) 按流每 64 个块记录一次帧、原生调用栈和未结束的参数状态。索引还含块偏移、全局事件与流内指令计数、调用表、脚本定义、汇总和分支计数。调用表顺序写入文件，查询时分批读取。索引绑定原文件的设备、inode、长度、mtime、ctime 和头部。原文件更新或复制后应新建索引。
+- [RUYIDX v2](../native/bytecode/offline/index.h) 按流每 64 个块记录一次帧、原生调用栈和未结束的参数状态。索引还含块偏移、全局事件与流内指令计数、调用表、脚本定义、汇总和分支计数。调用表顺序写入文件，查询时分批读取。原文件的设备、inode 或时间变化时，核对长度、头部、块目录、文件尾和建索引时保存的正文校验值。可直接查询复制后的文件对，无需改写归档。副本每次打开会多顺序读一次录制。频繁查询时也可另建本地索引。
+- 仍可读旧版 `.rbi`。v1 没有录制正文校验值，移动时请保留 `.rbc` 的 mtime。读取副本时将检查时间、大小、头尾和每个块头，无法识别保留全部这些信息的等长正文替换。文件来源不确定时重新建索引。上述校验只检查意外变化。
 - [RUYIWN v1](../native/bytecode/offline/window.h) 保存窗口入口状态、带原始编号的单流记录块、引用的脚本及祖先元数据。可独立搬移和分析。`summary` 的 `window: true` 表示仅校验了这段窗口。`blocks` 是当前文件或选定范围的块数，重新分块后可能不同。
 - 两种文件均带损坏检查，使用 0600 权限独占发布。不写入源码正文，仍可能含 URL、脚本字节码、名称或值摘要，需按原录制的敏感级别保管。完整 `vault` 和 `lineage` 请使用原始 `.rbc`。
 - 在 Linux 上用 `python ci/bytecode_benchmark.py "$RBC" --start-op 1 --count 500000 --repeat 3` 测量各 CLI 的时间、最大 RSS 和文件系统读入量。可改用 `--task` 或 `--frame`。脚本会校验直接分析与导出后分析结果一致，自动清理临时产物。首次编译耗时另计。
@@ -239,9 +250,12 @@ rope 只记长度。对象保留类名和可选编号，Symbol、BigInt 记录�
 
 - `summary` 和 `events` 顺序解码。CLI 计数和建索引时只校验源码块的长度与顺序。脚本、任务、热点和检查点表会随录制增大。
 - `hotspots` 按动态分支后继计数，至少两个不同目标，默认至少命中 3 次。以观测次数乘后继信息熵排序。高分是分发器候选，普通条件分支也可能上榜。
-- `taint` 和 `slice` 依据动态栈、帧槽、直接调用的实参和返回值回溯显式数据依赖。打开 `OBJECT_IDS` 可按对象编号和字段查找最近的写入，并关联闭包、`arguments` 和剩余参数。严格模式下形参与 `arguments` 分开记录。
-- 原生调用保留观察到的 JS 回调返回值及实参对象的一层可见字段写入作为可能依赖。动态名字解析、代理、展开调用、原生调用、未观察到的堆修改等保留 `unknown`。不推断未执行路径、隐式控制依赖或任意跨线程数据复制。
-- `slice --fold` 只折叠可验证的基本值运算，检查实测结果及有符号零。显式输入保持 Input。IR 保留原事件编号，父调用可能引用后出现的子返回。分析默认限制为 100 万个节点，可用 `--max-nodes` 调整。
+- `taint` 和 `slice` 依据动态栈、帧槽、实参和返回值回溯显式依赖。打开 `NATIVE` 可按 `Function.prototype.call` 的位置转发接收者和后续实参。再打开 `OBJECT_IDS` 可按 `apply` 容器的数字键展开已观察到的数组、`arguments` 和普通类数组对象，或按视图读取单一写入来源的元素。严格模式下形参与 `arguments` 分开记录。重复值不会用作搜索生产者的依据。
+- 已识别的原生操作带 `summary`。例如 `String.fromCharCode` 依赖实际字符码，`Array.pop` 消耗末项，`Array.join` 读取数字项和分隔符，`JSON.stringify` 追踪可见的嵌套字段。数组的 push、shift、unshift、长度缩减和字段删除会更新记录。动态名称、代理、访问器、未观察到的堆修改等仍有限制。
+- 有对象编号时，`memory` 描述对象、可见的底层 buffer 编号、从存储头开始的字节 offset 和已知的 bytes。范围左闭右开。视图和 subarray 共享存储，复制构造和 slice 创建独立存储。跨元素宽度的写入只覆盖重叠字节。批量复制的原生节点保留其源区间的所有写入，可能包含其他元素。DataView、TypedArray.set、fill、copyWithin 和 TextEncoder.encode 等会留下写入标记。未能判定准确范围的操作可带 `possible_write`。
+- 观察到 SubtleCrypto 返回的 Promise、同一对象的 then 注册、对应的 promise 任务恢复及唯一 ArrayBuffer 实参时，来源节点带 `async_result`，原始返回仍是 Promise。保留 `native_gap`，录制不包含原生函数内部的指令或逐字节写入。分析也不推断未执行路径、隐式控制依赖或任意跨线程复制。
+- `slice --fold` 折叠可验证的基本值运算，检查实测结果及有符号零。同一位置连续追加至少 3 个可核对的单字符时，可输出 `CharCodeConcat`，保留末次 Add 的 id、首次 Add 的 first、字符数 count、初始字符串和相关写入。连续视图读取带 `memory.kind=read_range`，普通数组和连续常量字符码分别带 `start_index` 和 `start_code`。显式输入保持 Input。省略 `--fold` 可逐条查看，`taint` 始终在原图上运行。
+- IR 保留原事件编号，父调用可能引用后出现的子返回。Python 的 `graph.nodes[i].summary`、`graph.nodes[i].memory` 和 `graph.nodes[i].opaque` 可单独查看。分析默认限制为 100 万个节点，可用 `--max-nodes` 调整。
 
 ## 隔离构建
 
