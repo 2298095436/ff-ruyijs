@@ -74,6 +74,14 @@ struct Field {
   string key;
 };
 
+inline Field keyOf(uint64_t object, Bytes atom) {
+  if (completeString(atom)) return {object, stringKey(atom)};
+  double n;
+  if (number(atom, n) && std::trunc(n) == n && std::abs(n) < 9007199254740992.0)
+    return {object, numericKey(int64_t(n))};
+  return {};
+}
+
 inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
   if (e.inputs.empty()) return {};
   Cursor cur(e.inputs);
@@ -85,11 +93,7 @@ inline Field property(const Event& e, uint32_t immediate, Bytes atom) {
     if (!cur.left()) return {};
     atom = value(cur);
   }
-  if (completeString(atom)) return {object, stringKey(atom)};
-  double n;
-  if (number(atom, n) && std::trunc(n) == n && std::abs(n) < 9007199254740992.0)
-    return {object, numericKey(int64_t(n))};
-  return {};
+  return keyOf(object, atom);
 }
 
 // Keep insertion order for native arguments. A property delete removes a
@@ -399,9 +403,17 @@ class Graph : public All {
       require(i < s.frames.size(), "missing frame in checkpoint");
       frames[i].natives.emplace_back();
     }
-    for (size_t j = 1; j < frames.size(); ++j) {
-      if (!s.frames[j].caller) continue;
-      frames[j].gap = frames[j-1].natives.empty() ? Unknown::WindowInput : Unknown::NativeGap;
+    for (size_t j = 0; j < frames.size(); ++j) {
+      auto& prior = s.frames[j];
+      auto& f = frames[j];
+      f.argc = prior.argc;
+      for (auto slot : prior.assigned) {
+        if (slot == returnSlot) f.result = outside;
+        else f.slots[slot] = outside;
+      }
+      if (!prior.caller || !j) continue;
+      if (!frames[j-1].natives.empty()) f.gap = Unknown::NativeGap;
+      else if (prior.direct) f.gap = Unknown::WindowInput;
     }
   }
 

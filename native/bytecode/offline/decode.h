@@ -179,6 +179,8 @@ inline void Trace::decode(Event& e) {
       e.frame = &f;
       f.task = task;
       f.enter = e.index;
+      f.argc = argc;
+      f.direct = flags & 4;
       f.before = s.ops;
       if (argc) s.args = {id, 0, argc};
       if (flags & 1) value(cur);

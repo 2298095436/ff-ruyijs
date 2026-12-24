@@ -94,6 +94,48 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   }
   if (call.calls.empty() && binary(e, flow, call)) return true;
   if (!call.positional || !call.calls.empty()) return false;
+  if (call.is("DefineProperty") && call.argc == 6 && tagged(e.inputs, Tag::True) &&
+      className(call.argument(0)) == "Object") {
+    auto key = keyOf(identity(call.argument(0)), call.argument(1));
+    if (!key.object) return false;
+    auto& fields = flow.properties[key.object];
+    // SpiderMonkey's self-hosted DefineProperty passes the descriptor
+    // flags followed by the value/getter and the setter.
+    auto flags = natural(call.argument(2));
+    constexpr uint32_t data = 0x100, accessor = 0x200;
+    if ((flags & (data | accessor)) != data || !available(call.args[3]) ||
+        tagged(call.argument(3), Tag::Undefined)) {
+      fields.erase(key.key);
+      fields.own = false;
+      return false;
+    }
+    fields.put(key.key, call.node, identity(call.argument(3)));
+    summarized(call, "Object.defineProperty", Edges(call.args).first(4));
+    return true;
+  }
+  if (call.is("assign") && call.argc && className(e.inputs) == "Object" &&
+      identity(e.inputs) && identity(e.inputs) == identity(call.argument(0))) {
+    auto& target = flow.properties[identity(e.inputs)];
+    Cursor cur(call.actuals);
+    value(cur);
+    Refs refs = call.args;
+    while (cur.left()) {
+      auto src = value(cur);
+      if (identity(src) == identity(e.inputs)) continue;
+      auto it = flow.properties.find(identity(src));
+      if (className(src) != "Object" || it == flow.properties.end() || !it->second.own) {
+        target = {};
+        return false;
+      }
+      it->second.each([&](const string& key, Ref writer, uint64_t child) {
+        target.put(key, writer, child);
+        refs.push_back(writer);
+      });
+    }
+    std::sort(refs.begin(), refs.end());
+    summarized(call, "Object.assign", refs);
+    return true;
+  }
   if ((call.is("Array") || call.is("std_Array")) && identity(e.inputs) &&
       className(e.inputs) == "Array") {
     auto& fields = flow.properties[identity(e.inputs)];

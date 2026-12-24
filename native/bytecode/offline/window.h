@@ -4,7 +4,7 @@
 
 namespace ruyijs::bytecode::offline {
 
-// RUYIWN v1 is a bounded view into an existing recording. Each
+// RUYIWN is a bounded view into an existing recording. Each
 // chunk starts with the original event id, followed by contiguous records
 // from the selected stream. The dictionary is appended after the body so
 // only referenced scripts and source/task ancestors need to be written.
@@ -77,6 +77,7 @@ class Extract : public All {
 
   void start(Trace& t, Stream& s) {
     h_.header = t.header;
+    if (!s.frames.empty()) h_.version = 2;
     h_.stream = s.id;
     h_.pid = s.pid;
     snapshot(state_, s);
@@ -114,7 +115,7 @@ template <class Visitor>
 Pass readWindow(File& file, Trace& t, Visitor& out) {
   auto before = file.id();
   auto h = file.get<WindowHeader>("incomplete window header");
-  require(!std::memcmp(h.magic, WindowHeader{}.magic, 8) && h.version == 1 &&
+  require(!std::memcmp(h.magic, WindowHeader{}.magic, 8) && (h.version == 1 || h.version == 2) &&
           !h.reserved && h.first && h.first <= h.last && h.last <= (1ULL << 38) &&
           h.events && h.events <= h.last - h.first + 1 && h.blocks && h.blocks <= h.events,
           "invalid window header");

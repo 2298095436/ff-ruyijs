@@ -89,8 +89,13 @@ struct Frame : FrameState {
   Script* entry;
   uint64_t enter = 0, before = 0;
   uint32_t task = 0, prior = 0;
+  uint32_t argc = 0;
+  bool direct = false;
+  std::vector<uint32_t> assigned;
   explicit Frame(FrameState state, Script* script) : FrameState(state), entry(script) {}
 };
+
+inline constexpr uint32_t argumentSlot = 1u << 31, returnSlot = UINT32_MAX;
 
 struct Stream {
   uint32_t id = 0, pid = 0, sequence = 0, lastId = 0;
@@ -130,6 +135,25 @@ struct Event {
     return record.kind >= Kind::Enter && record.kind <= Kind::NativeEnd;
   }
 };
+
+// Keep this state only while building or seeking an index. The selected
+// graph starts empty and never imports producers preceding the window.
+inline void rememberSlot(const Event& e) {
+  if (e.record.kind != Kind::Op) return;
+  auto& f = *e.frame;
+  auto& op = e.opcode->name;
+  uint32_t slot = returnSlot;
+  auto* imm = f.entry->code.data() + f.pc + 1;
+  if (op == "SetLocal" || op == "InitLexical") {
+    if (e.opcode->length != 4) return;
+    slot = load<uint16_t>(imm) | uint32_t(imm[2]) << 16;
+  } else if (op == "SetArg") {
+    if (e.opcode->length != 3) return;
+    slot = load<uint16_t>(imm) | argumentSlot;
+  } else if (op != "SetRval") return;
+  if (std::find(f.assigned.begin(), f.assigned.end(), slot) == f.assigned.end())
+    f.assigned.push_back(slot);
+}
 
 struct Trace {
   FileHeader header{};

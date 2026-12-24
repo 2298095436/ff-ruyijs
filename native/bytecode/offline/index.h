@@ -40,9 +40,16 @@ inline uint64_t checksum(uint64_t sum, Bytes bytes) {
 inline void snapshot(Data& out, const Stream& s) {
   append(out, s.lastId);
   append(out, s.args);
-  append(out, uint32_t(s.frames.size()));
+  // The high bit distinguishes extended frame state from earlier checkpoints.
+  append(out, uint32_t(s.frames.size()) | (s.frames.empty() ? 0 : 0x80000000u));
   append(out, uint32_t(s.natives.size()));
-  for (auto& f : s.frames) append(out, static_cast<const FrameState&>(f));
+  for (auto& f : s.frames) {
+    append(out, static_cast<const FrameState&>(f));
+    append(out, f.argc);
+    append(out, uint32_t(f.direct));
+    append(out, uint32_t(f.assigned.size()));
+    for (auto slot : f.assigned) append(out, slot);
+  }
   for (auto& n : s.natives) append(out, n);
 }
 
@@ -51,6 +58,8 @@ inline void restore(Stream& s, Cursor& cur) {
   s.args = cur.get<Args>();
   require(!s.args.total || s.args.offset < s.args.total, "invalid pending arguments");
   auto frames = cur.get<uint32_t>(), natives = cur.get<uint32_t>();
+  bool extended = frames & 0x80000000u;
+  frames &= 0x7fffffffu;
   require(size_t(frames) * sizeof(FrameState) + size_t(natives) * sizeof(NativeState)
           <= cur.left(), "short checkpoint");
   uint32_t last = 0;
@@ -60,7 +69,16 @@ inline void restore(Stream& s, Cursor& cur) {
     require((!f.caller || f.caller == last) && last < f.id && f.id <= s.lastId &&
             (f.pc == noPc || f.pc < entry.size) && f.pending >= -1 && f.pending <= 127,
             "invalid frame checkpoint");
-    s.frames.emplace_back(f, &entry);
+    auto& frame = s.frames.emplace_back(f, &entry);
+    if (extended) {
+      frame.argc = cur.get<uint32_t>();
+      auto direct = cur.get<uint32_t>(), count = cur.get<uint32_t>();
+      require(direct <= 1 && (!direct || f.caller) && count <= cur.left()/4,
+              "invalid frame inputs");
+      frame.direct = direct;
+      frame.assigned.reserve(count);
+      for (uint32_t j = 0; j < count; ++j) frame.assigned.push_back(cur.get<uint32_t>());
+    }
     last = f.id;
   }
   size_t i = 0;
@@ -136,6 +154,7 @@ class IndexWriter : public All {
 
   void record(const Event& e) {
     if (e.record.kind == Kind::Op) {
+      rememberSlot(e);
       hot_.record(e);
     } else if (e.record.kind == Kind::Leave) {
       auto& f = *e.frame;

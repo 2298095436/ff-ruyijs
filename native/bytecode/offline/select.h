@@ -185,7 +185,7 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
         refs.include(e);
         t.consume(e);
         out.record(e);
-      }
+      } else rememberSlot(e);
       if (rec.kind == Kind::Leave) s.frames.pop_back();
     }
     if (out.pause()) co_await std::suspend_always{};

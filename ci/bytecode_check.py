@@ -321,6 +321,8 @@ class BytecodeTests(unittest.TestCase):
             ("let o={x:a,y:b}; delete o.x; return JSON.stringify(o)", '{"y":42}', [1]),
             ("let o={x:{y:a,z:b}};delete o.x.y;return JSON.stringify(o)", '{"x":{"z":42}}', [1]),
             ("let o={x:{y:b}};o.x.y=a;return JSON.stringify(o)", '{"x":{"y":42}}', [0]),
+            ("let o={x:a};Object.defineProperty(o,'x',{value:b});return o.x", 42, [1]),
+            ("let o={x:a};Object.assign(o,{x:b});return o.x", 42, [1]),
             ("return [a,b].pop()", 42, [1]),
             ("let v=[a,b]; v.pop(); return v.join('')", "42", [0]),
             ("let v=[a]; v.x=b; return v.join('-')", "42", [0]),
@@ -398,10 +400,38 @@ class BytecodeTests(unittest.TestCase):
             self.assertIn("native_gap", [n.opaque for n in args])
             self.assertFalse(args[-1].opaque)
             self.assertNotIn("window input", [n.opaque for n in args])
+        missing = args[0].index
+        path = self.directory / "missing.rbw"
+        index.extract(path, first=missing)
+        for trace in (Trace(path), index.trace(first=missing)):
+            self.assertEqual(Analysis(trace).nodes[missing].opaque, "unmodeled_frame_input")
         last = [n.index for n in g.nodes.values() if n.op == "Int8"][-1]
         cut = Analysis(index.trace(first=last+1))
         arg, = [n for n in cut.nodes.values() if n.op == "GetArg"]
         self.assertEqual(arg.opaque, "window input")
+
+    def test_checkpoint_slot_evidence(self):
+        with self.record() as ctx:
+            ctx.eval("""
+                function run(x) {
+                  let saved=x+1;
+                  for (let i=0;i<12000;++i) {}
+                  return saved+x;
+                }
+                run(41)
+            """, filename=ROOT)
+        g = Analysis(Trace(self.path))
+        local = [n.index for n in g.nodes.values() if n.op == "GetLocal"][-1]
+        arg = [n.index for n in g.nodes.values() if n.op == "GetArg"][-1]
+        index = Index(self.path)
+        index.build()
+        path = self.directory / "after.rbw"
+        index.extract(path, first=local)
+        for t in (Trace(path), index.trace(first=local)):
+            part = Analysis(t)
+            for i in (local, arg):
+                self.assertEqual(part.nodes[i].opaque, "window input")
+                self.assertTrue(g.nodes[i].deps)
 
     def test_backing_store(self):
         cases = (

@@ -149,7 +149,6 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     unknown = Unknown::WindowInput;
   if ((e.record.flags & 1) || std::find(inputs.begin(), inputs.end(), 0) != inputs.end())
     unknown = Unknown::Stack;
-  constexpr uint64_t argBit = 1ULL << 32;
   auto& mutation = f.mutation;
   mutation.kind = Mutation::None;
   if (oneOf(op, {"GetLocal", "GetArg", "GetFrameArg", "RetRval", "GetRval"})) {
@@ -160,16 +159,16 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       bool arg = op != "GetLocal";
       if (op == "GetArg" && f.mapped) producer = f.mapped->get(numericKey(num));
       if (!producer) {
-        auto slot = f.slots.find(num | (arg ? argBit : 0));
+        auto slot = f.slots.find(num | (arg ? argumentSlot : 0));
         if (slot != f.slots.end()) producer = slot->second;
         else if (arg && num < f.args.size()) producer = f.args[num];
       }
     }
     if (available(producer)) inputs.assign(1, producer);
-    else if (producer == outside || (op == "GetLocal" && f.checkpoint))
+    else if (producer == outside)
       unknown = Unknown::WindowInput;
     else if (op == "GetArg" || op == "GetFrameArg")
-      unknown = (f.checkpoint || num < f.argc) ? f.gap : Unknown::Frame;
+      unknown = num < f.argc ? f.gap : Unknown::Frame;
     else unknown = Unknown::Frame;
   } else if (op == "Arguments" || op == "Rest") {
     if (!(trace_.header.options & ObjectIds)) {
@@ -194,7 +193,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     auto arg = tagged(e.inputs, Tag::Int32) ? load<uint32_t>(e.inputs.data() + 1) : UINT32_MAX;
     if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
     else if (arg < f.args.size() && f.args[arg] == outside) unknown = Unknown::WindowInput;
-    else unknown = (f.checkpoint || arg < f.argc) ? f.gap : Unknown::Argument;
+    else unknown = arg < f.argc ? f.gap : Unknown::Argument;
   } else if (op == "GetGName" || op == "GetName") {
     if (completeString(atom)) {
       auto it = flow.globals.find(stringKey(atom));
@@ -249,7 +248,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     result(f.last, e.inputs, op);
     f.result = f.last;
   } else if (oneOf(op, {"SetLocal", "InitLexical", "SetArg"})) {
-    f.slots[num | (op == "SetArg" ? argBit : 0)] = f.last;
+    f.slots[num | (op == "SetArg" ? argumentSlot : 0)] = f.last;
     if (op == "SetArg" && f.mapped) {
       auto key = numericKey(num);
       if (f.mapped->get(key)) f.mapped->put(key, f.last, identity(e.inputs));
