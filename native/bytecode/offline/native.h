@@ -11,6 +11,36 @@ inline bool arrayMethod(const Boundary& call) {
           call.is("splice") || call.is("concat"));
 }
 
+// Freeze indexed values before an object operation. A view may be changed
+// via any alias before the result of the enumeration is actually consumed.
+inline const Fields* enumerableSource(Flow& flow, Bytes object, Ref owner, Fields& snapshot) {
+  auto id = identity(object);
+  auto it = flow.properties.find(id);
+  if (!elementWidth(className(object))) {
+    if (!oneOf(className(object), {"Object", "Array", "Arguments"}) ||
+        it == flow.properties.end() || !it->second.own) return nullptr;
+    return &it->second;
+  }
+  auto* view = flow.memory.find(id);
+  if (!view || !view->indexed || view->length() > (1u << 20)) return nullptr;
+  auto data = ArgumentBytes::snapshot(flow.memory, id, *view, view->length());
+  snapshot.own = true;
+  for (size_t i = 0; i < view->length(); ++i) {
+    auto key = numericKey(i);
+    snapshot.put(key, owner);
+    snapshot.argument(key, {data, i});
+  }
+  if (it != flow.properties.end()) {
+    auto& fields = it->second;
+    if (fields.hasAccessors || !fields.partial.empty()) return nullptr;
+    fields.ordered([&](const string& key, Ref writer, uint64_t child) {
+      if (indexKey(key) != unknownLength || !fields.enumerable(key)) return;
+      snapshot.put(key, writer, child, fields.keySource(key));
+    });
+  }
+  return &snapshot;
+}
+
 // JSON.stringify uses a replacer array as a property list at every object
 // level. Recover the element value, not the result of the array initializer
 // (the latter is the array itself). Never filter on a truncated preview.
@@ -204,6 +234,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   }
   auto key = numericKey(call.is("shift") || !length ? 0 : length - 1);
   auto ref = length ? fields.get(key) : 0;
+  if (ref) flow.materialize(fields, key, e.inputs);
   auto child = fields.child(key);
   bool known = !length || (ref && child == identity(e.inputs));
   auto gap = !ref && length ? fields.missing(key) : Unknown::None;
@@ -327,33 +358,44 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     summarized(call, "ToObject", call.args);
     return true;
   }
-  if (targetId && (call.is("keys") || call.is("values")) && identity(e.inputs) &&
-      className(e.inputs) == "Array" && oneOf(className(dest), {"Object", "Array", "Arguments"}) &&
+  if (targetId && (call.is("keys") || call.is("values") || call.is("entries")) &&
+      identity(e.inputs) && className(e.inputs) == "Array" &&
       (className(call.receiver) == "Function" || tagged(call.receiver, Tag::Null) ||
        tagged(call.receiver, Tag::Undefined))) {
-    auto it = flow.properties.find(targetId);
-    if (it == flow.properties.end()) return false;
-    auto& fields = it->second;
+    Fields indexed;
+    auto source = enumerableSource(flow, dest, call.node, indexed);
+    if (!source) return false;
+    auto& fields = *source;
     if (!fields.own || fields.hasAccessors || !fields.partial.empty() || !fields.missing().empty())
       return false;
-    bool keys = call.is("keys");
+    bool keys = call.is("keys"), entries = call.is("entries");
     Fields result;
     result.own = true;
     result.length = 0;
     fields.ordered([&](const string& key, Ref writer, uint64_t child) {
       if (!fields.enumerable(key) || (className(dest) == "Array" && lengthKey(key))) return;
       auto slot = numericKey(result.length);
-      if (keys) {
+      if (entries) {
+        auto keyRef = fields.keySource(key);
+        auto range = fields.argument(key);
+        result.put(slot, call.node);
+        result.entry(slot, {keyRef ? keyRef : call.node, writer, child,
+                            range ? *range : ArgumentRange{}});
+      } else if (keys) {
         auto source = fields.keySource(key);
         if (source == outside) result.missing(result.length, Unknown::WindowInput);
         else result.put(slot, source ? source : call.node);
       } else {
         result.put(slot, writer, child);
         if (auto range = fields.argument(key)) result.argument(slot, *range);
+        if (auto pair = fields.entry(key)) result.entry(slot, *pair);
       }
     });
     flow.properties[identity(e.inputs)] = std::move(result);
-    summarized(call, keys ? "Object.keys" : "Object.values", Edges(call.args).first(1));
+    if (elementWidth(className(dest)))
+      observedStores_[call.node].push_back(flow.memory.find(targetId)->store);
+    summarized(call, keys ? "Object.keys" : entries ? "Object.entries" : "Object.values",
+               Edges(call.args).first(1));
     return true;
   }
   if (targetId && ((call.is("assign") && identity(e.inputs) == targetId &&
@@ -372,6 +414,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       excluded = &it->second;
     }
     std::map<uint64_t, Ref> elements;
+    std::map<uint64_t, ArgumentRange> ranges;
     Cursor cur(call.actuals);
     value(cur);
     Refs refs = call.args;
@@ -379,50 +422,65 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       auto src = value(cur);
       if (identity(src) == targetId || tagged(src, Tag::Null) || tagged(src, Tag::Undefined))
         continue;
-      auto it = flow.properties.find(identity(src));
-      if (!oneOf(className(src), {"Object", "Array", "Arguments"}) || it == flow.properties.end() ||
-          !it->second.own) {
+      // Object.assign performs interleaved Get and Set. On overlapping
+      // views later source elements can see earlier destination writes.
+      auto* from = flow.memory.find(identity(src));
+      if (view && from && from->indexed && view->store == from->store &&
+          (view->bytes == unknownLength || from->bytes == unknownLength ||
+           (view->offset < from->offset + from->bytes && from->offset < view->offset + view->bytes))) {
+        target = {};
+        readBytes(flow, call.node, *from, 0, from->bytes == unknownLength
+                      ? maxBytes - from->offset : from->bytes, call.inputs.writes);
+        possibleWrite(flow, call, targetId);
+        return false;
+      }
+      Fields indexed;
+      auto source = enumerableSource(flow, src, call.node, indexed);
+      if (!source) {
         target = {};
         if (view) possibleWrite(flow, call, targetId);
         return false;
       }
       if (!view) {
-        for (auto [index, reason] : it->second.missing()) {
+        for (auto [index, reason] : source->missing()) {
           auto key = numericKey(index);
           if (excluded && excluded->get(key)) continue;
           target.erase(key);
           target.missing(index, reason);
         }
-      } else if (!it->second.missing().empty()) {
+      } else if (!source->missing().empty()) {
         possibleWrite(flow, call, targetId);
         return false;
       }
-      for (auto& p : it->second.partial) {
+      for (auto& p : source->partial) {
         if (!p.enumerable) continue;
         target.partial.push_back(p);
         refs.push_back(p.writer);
       }
       bool setLength = false;
-      it->second.ordered([&](const string& key, Ref writer, uint64_t child) {
-        if (!it->second.enumerable(key) || (excluded && excluded->get(key)) ||
+      source->ordered([&](const string& key, Ref writer, uint64_t child) {
+        if (!source->enumerable(key) || (excluded && excluded->get(key)) ||
             (className(src) == "Array" && lengthKey(key))) return;
         if (auto i = indexKey(key); view && i != unknownLength) {
-          if (view->covers(i * view->width, view->width))
+          if (view->covers(i * view->width, view->width)) {
             elements[i] = writer;
+            if (auto range = source->argument(key)) ranges[i] = *range;
+            else ranges.erase(i);
+          }
         } else {
           if (lengthKey(key)) {
             setLength = true;
             if (className(dest) == "Array") target.lengthSource = writer;
-          } else if (className(dest) == "Array") target.grow(i, it->second.keySource(key));
-          target.put(key, writer, child, it->second.keySource(key));
-          if (auto range = it->second.argument(key)) target.argument(key, *range);
+          } else if (className(dest) == "Array") target.grow(i, source->keySource(key));
+          target.put(key, writer, child, source->keySource(key));
+          if (auto range = source->argument(key)) target.argument(key, *range);
+          if (auto pair = source->entry(key)) target.entry(key, *pair);
         }
-        refs.push_back(writer);
       });
       if (setLength) {
         // Enumerable array indices precede string keys in each source.
         // Apply length last, even if the field table iterates it first.
-        auto length = it->second.arrayLikeLength;
+        auto length = source->arrayLikeLength;
         if (className(dest) == "Array") {
           if (length > UINT32_MAX) {
             target = {};
@@ -435,6 +493,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         }
       }
     }
+    bool known = target.partial.empty();
     if (!elements.empty()) {
       auto& copy = transfers_[call.node];
       copy.context = std::count_if(call.args.begin(), call.args.end(), available);
@@ -444,15 +503,25 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         flow.memory.stores[view->store].write(view->offset + i * view->width,
                                               view->width, call.node);
         copy.ranges.push_back({i, i + 1, writer});
+        if (auto it = ranges.find(i); it != ranges.end()) {
+          auto& arg = it->second;
+          if (!arg.bytes->read(arg.offset, 1, [&](uint64_t, uint64_t, Ref r) {
+                refs.push_back(r);
+              })) known = false;
+        } else refs.push_back(writer);
       }
+      if (!ranges.empty()) arraySources_[call.node] = std::move(ranges);
       // Sparse numeric keys do not imply a write to the holes.
       bool contiguous = elements.rbegin()->first + 1 - copy.offset == elements.size();
       access(call.node, "native_write", targetId, *view, copy.offset * view->width,
              contiguous ? elements.size() * view->width : unknownLength);
     }
     std::sort(refs.begin() + call.args.size(), refs.end());
+    // A normal assignment returns the target. Its current field writers
+    // are consumed separately by reads and serialization.
+    if (!view && known) refs.resize(1);
     summarized(call, call.copyProperties ? "CopyDataProperties" : "Object.assign", refs,
-               target.partial.empty() ? Unknown::None : Unknown::NativeGap);
+               known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
   bool unbound = tagged(call.receiver, Tag::Null) || tagged(call.receiver, Tag::Undefined);
@@ -620,16 +689,13 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
       if (view->length() != unknownLength && view->length() != argc) return false;
       auto size = uint64_t(argc) * view->width;
       if (!view->covers(0, size)) return false;
-      auto& storage = flow.memory.stores[view->store];
-      auto snapshot = std::make_shared<ArgumentBytes>(ArgumentBytes{id, *view, {}});
+      expanded.direct = ArgumentBytes::snapshot(flow.memory, id, *view, argc);
       args.resize(argc);
-      storage.ranges(view->offset, size, [&](uint64_t first, uint64_t last, Ref writer) {
-        snapshot->ranges.push_back({first, last, writer});
+      for (auto [first, last, writer] : expanded.direct->ranges) {
         auto start = (first - view->offset) / view->width;
         auto end = (last - 1 - view->offset) / view->width + 1;
         std::fill(args.begin() + start, args.begin() + end, writer);
-      });
-      expanded.direct = std::move(snapshot);
+      }
     } else {
       if (!oneOf(className(array), {"Array", "Arguments", "Object"})) return false;
       auto it = flow.properties.find(id);

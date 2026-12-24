@@ -128,6 +128,16 @@ class Fields {
   };
   std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
+  // Object.entries allocates pairs internally. Their object ids become
+  // visible only when a pair is first read out of the returned array.
+ public:
+  struct Entry {
+    Ref key, value;
+    uint64_t child;
+    ArgumentRange range;
+  };
+ private:
+  std::unordered_map<size_t, Entry> entries_;
   // Keep unavailable materialized arguments out of the writer table:
   // neither a missing callback nor a cut slot is a usable graph ref.
   // A reversal can move a single cut argument to a very high sparse index.
@@ -196,6 +206,7 @@ class Fields {
       writers_[it->second] = ref;
       children_[it->second] = child;
       arguments_.erase(it->second);
+      entries_.erase(it->second);
     }
     if (length != unknownLength) {
       auto i = indexKey(key);
@@ -238,6 +249,16 @@ class Fields {
     auto arg = arguments_.find(it->second);
     return arg == arguments_.end() ? nullptr : &arg->second;
   }
+  void entry(const string& key, const Entry& pair) {
+    entries_.emplace(positions_.at(key), pair);
+  }
+  const Entry* entry(const string& key) const {
+    if (entries_.empty()) return nullptr;
+    auto it = positions_.find(key);
+    if (it == positions_.end()) return nullptr;
+    auto pair = entries_.find(it->second);
+    return pair == entries_.end() ? nullptr : &pair->second;
+  }
   void erase(const string& key) {
     forgetGetter(key);
     clearMissing(key);
@@ -249,6 +270,7 @@ class Fields {
     if (it == positions_.end()) return;
     writers_[it->second] = 0;
     arguments_.erase(it->second);
+    entries_.erase(it->second);
     positions_.erase(it);
   }
   void getter(const string& key) {
@@ -304,6 +326,7 @@ class Fields {
         if (i == unknownLength || i < n) return false;
         writers_[item.second] = 0;
         arguments_.erase(item.second);
+        entries_.erase(item.second);
         return true;
       });
     }
@@ -318,6 +341,7 @@ class Fields {
       auto name = numericKey(dest + i - first);
       result.put(name, writer, child);
       if (auto range = argument(key)) result.argument(name, *range);
+      if (auto pair = entry(key)) result.entry(name, *pair);
     });
   }
   void shift(int64_t offset, bool reverse = false) {
@@ -339,6 +363,7 @@ class Fields {
       if (!enumerable(key)) after.enumerable(dest, false);
       if (!writable(key)) after.writable(dest, false);
       if (auto a = argument(key)) after.argument(dest, *a);
+      if (auto pair = entry(key)) after.entry(dest, *pair);
     });
     *this = std::move(after);
   }
@@ -399,7 +424,7 @@ struct Boundary {
 };
 
 struct Mutation {
-  enum { None, Global, Binding, Write, Delete, Getter, Hole, LengthRead, ViewRead } kind = None;
+  enum { None, Global, Binding, Write, Delete, Getter, Hole, LengthRead, ViewRead, EntryRead } kind = None;
   Field field;
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
@@ -440,6 +465,22 @@ struct Flow {
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
+  void materialize(Fields& fields, const string& key, Bytes result) {
+    auto pair = fields.entry(key);
+    auto id = identity(result);
+    if (!pair || !id || className(result) != "Array") return;
+    auto [it, fresh] = properties.try_emplace(id);
+    if (fresh) {
+      auto& items = it->second;
+      items.own = true;
+      items.length = 2;
+      if (available(pair->key)) items.put(numericKey(0), pair->key);
+      else items.missing(0, pair->key == outside ? Unknown::WindowInput : Unknown::NativeGap);
+      items.put(numericKey(1), pair->value, pair->child);
+      if (pair->range) items.argument(numericKey(1), pair->range);
+    }
+    fields.put(key, fields.get(key), id);
+  }
   // Deleting a mapped index or making it read-only ends the alias. The
   // formal keeps its last value even if the property is created again.
   void detachArgument(Fields& fields, const string& key) {
@@ -529,6 +570,16 @@ struct Flow {
           // A JSON property list includes specified non-enumerable fields.
           if (filter->complete && !filter->names.contains(key)) return;
         } else if (!fields.enumerable(key)) return;
+        if (auto pair = fields.entry(key)) {
+          if (pair->key == outside) inputs.cut = true;
+          else if (pair->key && inputs.seen.insert(pair->key).second) inputs.writes.push_back(pair->key);
+          ref = pair->value;
+          child = pair->child;
+          if (pair->range) {
+            if (!readArgument(pair->range)) known = false;
+            return;
+          }
+        }
         if (auto a = fields.argument(key)) {
           if (!readArgument(*a)) known = false;
         } else if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);

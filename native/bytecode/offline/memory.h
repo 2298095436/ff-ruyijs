@@ -131,6 +131,15 @@ struct ArgumentBytes {
   uint64_t object;
   View view;
   std::vector<ByteSource> ranges;
+  static std::shared_ptr<const ArgumentBytes> snapshot(Memory& memory, uint64_t object,
+                                                        const View& view, uint64_t count) {
+    auto data = std::make_shared<ArgumentBytes>(ArgumentBytes{object, view, {}});
+    memory.stores[view.store].ranges(view.offset, count * view.width,
+        [&](uint64_t first, uint64_t last, uint32_t writer) {
+          data->ranges.push_back({first, last, writer});
+        });
+    return data;
+  }
   template<class Visit>
   bool read(uint64_t index, uint64_t count, Visit visit) const {
     auto first = view.offset + index * view.width;

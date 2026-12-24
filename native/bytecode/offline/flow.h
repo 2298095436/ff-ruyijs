@@ -149,6 +149,9 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     switch (mutation.kind) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
+      case Mutation::EntryRead:
+        flow.materialize(flow.properties.at(field.object), field.key, e.inputs);
+        break;
       case Mutation::ViewRead: {
         // A typed element can never contain undefined. Keep the base
         // and index, discarding the speculative read of an absent byte.
@@ -376,6 +379,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         if (!argumentBytes(Ref(nodes_.size()), *a->bytes, a->offset, 1, inputs))
           unknown = Unknown::NativeGap;
       } else {
+        if (producer && it->second.entry(key.key)) mutation = {Mutation::EntryRead, key};
         if (producer) inputs.push_back(producer);
         if (unknown == Unknown::None)
           unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
