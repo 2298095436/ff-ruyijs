@@ -131,6 +131,18 @@ class Fields {
   // neither a missing callback nor a cut slot is a usable graph ref.
   // A reversal can move a single cut argument to a very high sparse index.
   std::map<uint32_t, Unknown> missing_;
+  // apply reads length before numeric properties. Zero denotes length,
+  // numeric slot i is stored as i+1. No storage for ordinary data objects.
+  std::vector<uint32_t> getters_;
+  static uint32_t getterKey(const string& key) {
+    auto i = indexKey(key);
+    return i != unknownLength ? uint32_t(i + 1) : 0;
+  }
+  void forgetGetter(const string& key) {
+    if (getters_.empty()) return;
+    auto k = getterKey(key);
+    if (k || lengthKey(key)) std::erase(getters_, k);
+  }
  public:
   // A preview can rule out a key, but cannot identify the last writer.
   // Keep colliding writes separate from exact fields and from one another.
@@ -163,6 +175,7 @@ class Fields {
     if (!missing_.empty()) missing_.erase(indexKey(key));
   }
   void put(const string& key, Ref ref, uint64_t child = 0) {
+    forgetGetter(key);
     clearMissing(key);
     auto [it, added] = positions_.try_emplace(key, writers_.size());
     if (added) {
@@ -187,6 +200,11 @@ class Fields {
     attributes_[positions_.at(key)].enumerable = visible;
   }
   bool writable(const string& key) const {
+    if (!getters_.empty()) {
+      auto k = getterKey(key);
+      if ((k || lengthKey(key)) && std::binary_search(getters_.begin(), getters_.end(), k))
+        return false;
+    }
     auto it = positions_.find(key);
     return it == positions_.end() || attributes_[it->second].writable;
   }
@@ -211,6 +229,7 @@ class Fields {
     return arg == arguments_.end() ? nullptr : &arg->second;
   }
   void erase(const string& key) {
+    forgetGetter(key);
     clearMissing(key);
     if (lengthKey(key)) {
       arrayLikeLength = unknownLength;
@@ -221,6 +240,17 @@ class Fields {
     writers_[it->second] = 0;
     arguments_.erase(it->second);
     positions_.erase(it);
+  }
+  void getter(const string& key) {
+    erase(key);
+    auto k = getterKey(key);
+    if (!k && !lengthKey(key)) return;
+    getters_.insert(std::lower_bound(getters_.begin(), getters_.end(), k), k);
+    if (length != unknownLength) length = std::max(length, uint64_t(k));
+  }
+  uint64_t nextGetter(uint32_t first) const {
+    auto it = std::lower_bound(getters_.begin(), getters_.end(), first);
+    return it == getters_.end() ? unknownLength : *it;
   }
   Ref get(const string& key) const {
     auto it = positions_.find(key);
@@ -236,6 +266,8 @@ class Fields {
     for (auto& [key, i] : positions_) visit(key, writers_[i], children_[i]);
   }
   void truncate(uint64_t n) {
+    if (!getters_.empty() && n < UINT32_MAX)
+      getters_.erase(std::upper_bound(getters_.begin(), getters_.end(), n), getters_.end());
     if (!missing_.empty() && n < UINT32_MAX)
       missing_.erase(missing_.lower_bound(n), missing_.end());
     if (n < length) {
@@ -303,6 +335,14 @@ struct PropertyList {
   bool complete = true;
 };
 
+struct ApplyReads {
+  uint32_t next = 0;
+  size_t getters = 0;
+  uint64_t count = unknownLength;
+  Refs slots;
+  ExpandedArguments expanded;
+};
+
 struct Boundary {
   Ref node = 0;
   Data name, receiver, actuals;
@@ -310,6 +350,7 @@ struct Boundary {
   Ref thisArg = 0;
   Refs calls, args, literal;
   ExpandedArguments expanded;
+  std::unique_ptr<ApplyReads> reads;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
   bool helperLength = false, copyProperties = false, initPacked = false;
@@ -326,7 +367,7 @@ struct Boundary {
 };
 
 struct Mutation {
-  enum { None, Global, Binding, Write, Delete } kind = None;
+  enum { None, Global, Binding, Write, Delete, Getter } kind = None;
   Field field;
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
@@ -336,6 +377,7 @@ struct Mutation {
 struct Activation {
   Ref last = 0, result = 0, receiver = 0;
   bool direct = false, checkpoint = false, forwarded = false, spread = false;
+  bool applyGetter = false;
   bool argumentsModified = false;
   uint64_t spreadArray = 0;
   Ref spreadReceiver = 0;

@@ -287,6 +287,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     }
     if (!hasValue || !available(call.args[3])) {
       flow.detachArgument(fields, key.key);
+      if ((flags & accessor) && className(call.argument(3)) == "Function" &&
+          (indexKey(key.key) != unknownLength || lengthKey(key.key))) {
+        fields.getter(key.key);
+        return false;
+      }
       fields.erase(key.key);
       fields.own = false;
       return false;
@@ -494,19 +499,60 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   return false;
 }
 
+inline void appendActuals(const Fields& fields, Refs& args, ExpandedArguments& expanded,
+                          size_t end) {
+  for (size_t i = args.size(); i < end; ++i) {
+    auto key = numericKey(i);
+    auto writer = fields.get(key);
+    if (!writer && fields.missing(key) == Unknown::WindowInput) writer = outside;
+    args.push_back(writer);
+    if (auto range = fields.argument(key)) expanded.set(i, *range);
+  }
+}
+
+// CreateListFromArrayLike reads length, then each slot exactly once. A
+// getter may replace earlier or later slots while that list is being built.
+inline bool applyGetter(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver) {
+  if (argc || !outer.node || !outer.positional || outer.constructing || outer.invoked ||
+      !outer.is("apply") || className(outer.receiver) != "Function" || outer.args.size() < 2 ||
+      outer.calls.size() != (outer.reads ? outer.reads->getters : 0)) return false;
+  auto array = outer.argument(1);
+  auto id = identity(array);
+  if (!id || id != identity(receiver) ||
+      !oneOf(className(array), {"Object", "Array", "Arguments"})) return false;
+  auto it = flow.properties.find(id);
+  if (it == flow.properties.end() || !it->second.own) return false;
+  auto& fields = it->second;
+  auto key = fields.nextGetter(outer.reads ? outer.reads->next : 0);
+  if (key > (1u << 20)) return false;
+  if (!outer.reads) {
+    outer.reads = std::make_unique<ApplyReads>();
+    outer.reads->count = fields.length != unknownLength ? fields.length : fields.arrayLikeLength;
+  }
+  auto& reads = *outer.reads;
+  if (key && (key > reads.count || reads.count > (1u << 20))) return false;
+  if (key) appendActuals(fields, reads.slots, reads.expanded, key - 1);
+  reads.next = key + 1;
+  ++reads.getters;
+  return true;
+}
+
 // Use only a matching invocation of the target. A getter invoked while
 // collecting apply's actuals, or a callback under a different native, must
 // never acquire the wrapper's argument slots.
 inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
                     Ref& thisArg, Refs& args, ExpandedArguments& expanded) {
   if (!outer.node || !outer.positional || outer.constructing || outer.invoked ||
-      !outer.calls.empty() || className(outer.receiver) != "Function" ||
+      outer.calls.size() != (outer.reads ? outer.reads->getters : 0) ||
+      className(outer.receiver) != "Function" ||
       !(outer.is("call") || outer.is("apply"))) return false;
   outer.invoked = true;
   auto actual = outer.argument(0);
   if (outer.argc ? !std::equal(actual.begin(), actual.end(), receiver.begin(), receiver.end())
                  : !tagged(receiver, Tag::Undefined)) return false;
   if (outer.is("call") && argc != (outer.argc ? outer.argc - 1 : 0)) return false;
+  if (outer.reads && (outer.reads->count != argc || outer.reads->slots.size() > argc))
+    return false;
   // The receiver is independent of apply's argument container. Keep its
   // producer even when the array or its earlier writes are unavailable.
   if (!outer.args.empty()) {
@@ -543,13 +589,12 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
       auto it = flow.properties.find(id);
       if (it == flow.properties.end()) return false;
       if (className(array) == "Object" && !it->second.own) return false;
-      args.resize(argc);
-      for (uint32_t i = 0; i < argc; ++i) {
-        auto key = numericKey(i);
-        args[i] = it->second.get(key);
-        if (!args[i] && it->second.missing(key) == Unknown::WindowInput) args[i] = outside;
-        if (auto range = it->second.argument(key)) expanded.set(i, *range);
+      if (outer.reads) {
+        if (it->second.nextGetter(outer.reads->next) <= argc) return false;
+        args = std::move(outer.reads->slots);
+        expanded = std::move(outer.reads->expanded);
       }
+      appendActuals(it->second, args, expanded, argc);
     }
   }
   return true;
@@ -668,7 +713,10 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
   if (ref) {
     auto& node = nodes_[ref];
     bool modeled = false;
-    if (e.record.flags && call.forwarded && call.calls.size() == 1) {
+    if (e.record.flags && call.forwarded &&
+        call.calls.size() == 1 + (call.reads ? call.reads->getters : 0)) {
+      // The target result already reaches exactly the consumed getter slots.
+      if (call.reads) call.calls = {call.calls.back()};
       summarized(call, call.is("apply") ? "Function.apply" : "Function.call", {});
       modeled = true;
     } else if (e.record.flags) modeled = summarize(e, flow, call);

@@ -23,8 +23,11 @@ inline void Graph::enter(const Event& e, Flow& flow) {
   if (!caller.natives.empty()) {
     auto& call = caller.natives.back();
     child.gap = Unknown::NativeGap;
-    if (forward(flow, call, argc, e.record.bytes.subspan(24), child.receiver, child.args,
-                child.expanded))
+    auto receiver = e.record.bytes.subspan(24);
+    if (applyGetter(flow, call, argc, receiver)) {
+      child.applyGetter = true;
+      child.receiver = call.args[1];
+    } else if (forward(flow, call, argc, receiver, child.receiver, child.args, child.expanded))
       child.forwarded = child.direct = true;
     applyCut(child, *e.stream, e.frame->id);
     return;
@@ -67,6 +70,11 @@ inline void Graph::leave(const Event& e, Flow& flow) {
     if (info.caller && flow.frames.size() > 1) {
       auto& caller = flow.frames[flow.frames.size() - 2];
       if (caller.last) {
+        if (f.applyGetter) {
+          auto& reads = *caller.natives.back().reads;
+          if (reads.next == 1) reads.count = arrayLength(e.inputs);
+          else reads.slots.push_back(f.last);
+        }
         // Direct callees already connect their used arguments to producers.
         if (f.direct && caller.called.empty() && oneOf(op, {"Return", "RetRval"})) {
           if (f.forwarded) caller.natives.back().forwarded = true;
@@ -141,6 +149,12 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     switch (mutation.kind) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
+      case Mutation::Getter: {
+        auto& fields = flow.properties[field.object];
+        if (field.truncatedLength) fields.own = false;
+        else fields.getter(field.key);
+        break;
+      }
       case Mutation::Write: {
         if (field.truncatedLength) {
           auto& fields = flow.properties[field.object];
@@ -361,7 +375,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   } else if (e.environment && op != "GetAliasedVar") {
     mutation = {Mutation::Binding, {e.environment, {}}, e.slot};
   } else if (oneOf(op, {"InitProp", "InitHiddenProp", "InitLockedProp", "SetProp",
-                        "StrictSetProp", "InitElem", "InitHiddenElem", "InitLockedElem",
+                        "StrictSetProp", "InitPropGetter", "InitElemGetter",
+                        "InitElem", "InitHiddenElem", "InitLockedElem",
                         "InitElemArray", "InitElemInc", "SetElem", "StrictSetElem",
                         "DelProp", "StrictDelProp", "DelElem", "StrictDelElem"})) {
     auto field = property(e, num, atom);
@@ -372,6 +387,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     if (field.object) {
       mutation = {op.find("Del") == string::npos ? Mutation::Write : Mutation::Delete,
                   std::move(field), 0};
+      if (op.ends_with("Getter")) mutation.kind = Mutation::Getter;
       if (mutation.kind == Mutation::Write) {
         Cursor cur(e.inputs);
         Bytes last;

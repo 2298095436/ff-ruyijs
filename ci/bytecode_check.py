@@ -677,6 +677,48 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(part.nodes[this.index].opaque, "window input")
         self.assertEqual(part.nodes[arg.index].opaque, "native_gap")
 
+    def test_apply_getter_slots(self):
+        # The getter at index 1 changes both neighbors. Slot 0 is already
+        # materialized, while slot 2 must see the updated property.
+        for i, (expr, expected) in enumerate((("this", 41), ("x", 42), ("y", 43), ("z", 44))):
+            path = self.directory / f"apply-getter-{i}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function f(x,y,z) { 'use strict'; return """ + expr + """ }
+                    f.apply(41, {
+                        get length() { return 3 },
+                        0:42, get 1() { this[0]=45; this[2]=44; return 43 }, 2:46
+                    })
+                """, filename=ROOT), expected)
+            graph = Analysis(Trace(path))
+            nodes = list(graph.nodes.values())
+            values = {r.values[0]:r.index for r in nodes if r.op == "Int8"}
+            self.assertEqual(graph.taint(sources=values.values())["reached"], [values[expected]])
+            call, = [r for r in nodes if r.summary == "Function.apply"]
+            self.assertEqual(len(call.deps), 1)
+            slot = [r for r in nodes if r.op in ("FunctionThis", "GetArg", "GetFrameArg")][-1]
+            self.assertTrue(slot.deps)
+            self.assertFalse(slot.opaque)
+            index = Index(path)
+            index.build()
+            out = self.directory / f"getter-{i}.rbw"
+            index.extract(out, first=slot.index)
+            for trace in (index.trace(first=slot.index), Trace(out)):
+                self.assertEqual(Analysis(trace).nodes[slot.index].opaque, "window input")
+
+    def test_apply_array_getter(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                function f(x,y){return y}
+                const args=[41,42];
+                Object.defineProperty(args, 1, { get(){return 43} });
+                f.apply(args,args)
+            """, filename=ROOT), 43)
+        graph = Analysis(Trace(self.path))
+        values = {r.values[0]:r.index for r in graph.nodes.values()
+                  if r.op == "Int8" and r.values[0] in (41,42,43)}
+        self.assertEqual(graph.taint(sources=values.values())["reached"], [values[43]])
+
     def test_callback_is_not_a_cut_argument(self):
         with self.record(OBJECT_IDS=1) as ctx:
             ctx.eval("JSON.stringify({x:42},function replace(k,v){return v})", filename=ROOT)
