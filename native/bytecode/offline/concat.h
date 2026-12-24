@@ -45,37 +45,55 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
         (walk.flags[native] & Walk::Input) || nodes_[native].count != 1 ||
         nodes_[native].unknown != Unknown::None) break;
     auto elem = strip(deps(nodes_[native])[0]);
-    auto access = accesses_.find(elem);
-    if (op(elem) != "GetElem" || access == accesses_.end() || access->second.kind != "read")
-      break;
-    auto& read = access->second;
-    auto data = deps(nodes_[elem]);
-    if (data.size() < 3 || !(walk.flags[data[1]] & Walk::Constant)) break;
-    auto array = strip(data[0]);
     auto ch = valuesOf(nodes_[native]);
     double code;
-    if (identity(valuesOf(nodes_[array])) != read.object || !completeString(ch) || ch[5] != 1 ||
+    if (!completeString(ch) || ch[5] != 1 ||
         !number(valuesOf(nodes_[elem]), code) ||
         load<uint16_t>(ch.data()+6) != uint16_t(toUint32(code))) break;
-    if (!run.count) {
-      base = array;
-      run.range = read;
-      run.range.kind = "read_range";
+    if (walk.flags[elem] & Walk::Constant) {
+      auto n = natural(valuesOf(nodes_[elem]));
+      if (n > UINT16_MAX || (run.count && (run.pattern != CharRun::Codes || n + 1 != run.start)))
+        break;
+      run.pattern = CharRun::Codes;
+      run.start = n;
     } else {
-      if (array != base || read.store != run.range.store || read.object != run.range.object ||
-          read.offset + read.bytes != run.range.offset) break;
-      run.range.offset = read.offset;
-      run.range.bytes += read.bytes;
+      if (op(elem) != "GetElem") break;
+      auto data = deps(nodes_[elem]);
+      if (data.size() < 3 || !(walk.flags[data[1]] & Walk::Constant)) break;
+      auto array = strip(data[0]);
+      auto object = valuesOf(nodes_[array]);
+      if (!identity(object) || (run.count && array != base)) break;
+      base = array;
+      auto access = accesses_.find(elem);
+      if (access == accesses_.end()) {
+        auto i = natural(valuesOf(nodes_[data[1]]));
+        if (className(object) != "Array" || i >= UINT32_MAX ||
+            (run.count && (run.pattern != CharRun::Array || i + 1 != run.start))) break;
+        run.pattern = CharRun::Array;
+        run.start = i;
+      } else {
+        auto& read = access->second;
+        if (read.kind != "read" || identity(object) != read.object) break;
+        if (!run.count) {
+          run.range = read;
+          run.range.kind = "read_range";
+        } else {
+          if (run.pattern != CharRun::Typed || read.store != run.range.store ||
+              read.object != run.range.object || read.offset + read.bytes != run.range.offset) break;
+          run.range.offset = read.offset;
+          run.range.bytes += read.bytes;
+        }
+      }
+      for (auto writer : data.subspan(2))
+        if (seen.insert(writer).second) run.refs.push_back(writer);
     }
-    for (auto writer : data.subspan(2))
-      if (seen.insert(writer).second) run.refs.push_back(writer);
     ++run.count;
     run.first = at;
     prefix = left;
     at = strip(left);
   }
   if (run.count < 3) return false;
-  run.refs.push_back(base);
+  if (base) run.refs.push_back(base);
   run.refs.push_back(prefix);
   std::reverse(run.refs.begin(), run.refs.end());
   walk.runs.emplace(root, std::move(run));

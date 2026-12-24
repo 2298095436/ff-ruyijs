@@ -151,7 +151,8 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto& storage = memory.stores[backing];
     if (storage.buffer && storage.buffer != id) return false;
     storage.buffer = id;
-    memory.views.try_emplace(id, View{backing, 0, view->offset ? unknownLength : view->bytes});
+    auto* original = memory.find(backing);
+    memory.views.try_emplace(id, View{backing, 0, original ? original->bytes : unknownLength});
     access(ref, "buffer", receiver, *view, 0, view->bytes);
     return finish("ArrayBuffer.backing");
   }

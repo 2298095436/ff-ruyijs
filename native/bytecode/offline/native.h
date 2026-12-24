@@ -171,9 +171,10 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
           args[i] = writers[0];
       }
     } else {
-      if (!oneOf(className(array), {"Array", "Arguments"})) return false;
+      if (!oneOf(className(array), {"Array", "Arguments", "Object"})) return false;
       auto it = flow.properties.find(id);
       if (it == flow.properties.end()) return false;
+      if (className(array) == "Object" && !it->second.own) return false;
       args.resize(argc);
       for (uint32_t i = 0; i < argc; ++i) args[i] = it->second.get(numericKey(i));
     }
@@ -233,6 +234,10 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
     if (modeled) {
       if (f.natives.size() == 1 && f.last && call.positional) {
         nodes_[f.last].count = 0;
+        nodes_[f.last].unknown = Unknown::None;
+      } else if (f.natives.size() == 1 && f.last && nodes_[f.last].unknown == Unknown::Heap &&
+                 (call.is("buffer") || call.is("byteLength") || call.is("byteOffset") ||
+                  call.is("length"))) {
         nodes_[f.last].unknown = Unknown::None;
       }
     } else {

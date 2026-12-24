@@ -101,10 +101,13 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
   if (constant) j.raw(",\"constant\":").js(output);
   if (auto it = summaries_.find(ref); it != summaries_.end())
     j.raw(",\"summary\":").str(it->second);
-  if (run)
+  if (run) {
     j.raw(",\"count\":").num(run->count).raw(",\"first\":").num(nodes_[run->first].index)
         .raw(",\"summary\":\"String.fromCharCode\"");
-  if (auto it = accesses_.find(ref); run || it != accesses_.end()) {
+    if (run->pattern == CharRun::Array) j.raw(",\"start_index\":").num(run->start);
+    if (run->pattern == CharRun::Codes) j.raw(",\"start_code\":").num(run->start);
+  }
+  if (auto it = accesses_.find(ref); (run && run->pattern == CharRun::Typed) || it != accesses_.end()) {
     auto& a = run ? run->range : it->second;
     j.raw(",\"memory\":{\"kind\":").str(a.kind).raw(",\"object\":").num(a.object)
         .raw(",\"offset\":").num(a.offset);

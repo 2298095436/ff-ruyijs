@@ -261,8 +261,10 @@ struct Flow {
 };
 
 struct CharRun {
+  enum Pattern { Typed, Array, Codes } pattern = Typed;
   Ref first = 0;
   uint32_t count = 0;
+  uint64_t start = 0;
   Access range{};
   Refs refs;
 };

@@ -362,6 +362,7 @@ class BytecodeTests(unittest.TestCase):
         cases = (
             ("function f(x,y){return y} f.call(42,42,42)", [2]),
             ("function f(x,y){return y} f.apply(42,[42,42])", [2]),
+            ("function f(x,y){return y} f.apply(42,{0:42,1:42,length:2})", [2]),
             ("function f(x){'use strict';return this} f.apply(42,[42,42])", [0]),
             ("function f(x){'use strict';return this} f.call(42,42,42)", [0]),
             ("function f(x,y){return x} function g(a,b){return f.apply(42,arguments)} g(42,42)", [0]),
@@ -423,6 +424,7 @@ class BytecodeTests(unittest.TestCase):
             ("x[0]=a;new DataView(buf)[2]=b;return x[0]", [0]),
             ("x[0]=a;x[1]=b;x.copyWithin(0,1,2);return x[0]", [1]),
             ("x[0]=a;x[7]=b;x.reverse();return x[0]", [0, 1]),
+            ("let z=new Uint8Array(8);z[7]=a;x[7]=b;return new Uint8Array(z.subarray(0,2).buffer)[7]", [0]),
         )
         for i, (body, sources) in enumerate(cases):
             path = self.directory / f"alias-{i}"
@@ -486,6 +488,23 @@ class BytecodeTests(unittest.TestCase):
             self.assertTrue(all(i in visible for r in rows for i in r["inputs"]))
             self.assertEqual(set(visible), g.backwards(stop_at=[stop], fold=True))
         self.assertEqual(list(g.slice()), raw)
+
+    def test_char_code_sources(self):
+        for expr, field, expected in (("a[i]", "start_index", 0), ("i+65", "start_code", 65)):
+            path = self.directory / field
+            with self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function run() {
+                        const a=[65,66,67,68];let s='';
+                        for(let i=0;i<4;i++) s+=String.fromCharCode(""" + expr + """);
+                        return s;
+                    }
+                    run()
+                """, filename=ROOT), "ABCD")
+            g = Analysis(Trace(path))
+            run, = [r for r in g.slice(fold=True) if r["op"] == "CharCodeConcat"]
+            self.assertEqual((run["count"], run[field]), (4, expected))
+            self.assertNotIn("memory", run)
 
     def test_promise_buffer_provenance(self):
         with self.record(OBJECT_IDS=1) as ctx:
