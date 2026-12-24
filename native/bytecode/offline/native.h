@@ -146,6 +146,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   auto ref = length ? fields.get(key) : 0;
   auto child = fields.child(key);
   bool known = !length || (ref && child == identity(e.inputs));
+  auto gap = !ref && length ? fields.missing(key) : Unknown::None;
   Refs refs{call.thisArg};
   if (lengthWriter) refs.push_back(lengthWriter);
   if (ref && known) {
@@ -162,7 +163,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     }
   }
   summarized(call, call.is("pop") ? "Array.pop" : "Array.shift", refs,
-             known ? Unknown::None : Unknown::NativeGap);
+             known ? Unknown::None : gap != Unknown::None ? gap : Unknown::NativeGap);
   return true;
 }
 
@@ -458,6 +459,7 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
       for (uint32_t i = 0; i < argc; ++i) {
         auto key = numericKey(i);
         args[i] = it->second.get(key);
+        if (!args[i] && it->second.missing(key) == Unknown::WindowInput) args[i] = outside;
         if (auto range = it->second.argument(key)) expanded.set(i, *range);
       }
     }

@@ -72,7 +72,9 @@ inline void Graph::leave(const Event& e, Flow& flow) {
           if (f.forwarded) caller.natives.back().forwarded = true;
           else {
             nodes_[caller.last].count = 0;
-            if (f.spread) nodes_[caller.last].unknown = Unknown::None;
+            // With a complete return, only slots actually read by the
+            // callee can make the result depend on a preceding operand.
+            if (f.spread || !caller.partialCall.empty()) nodes_[caller.last].unknown = Unknown::None;
           }
         }
         caller.observeReturn(f.last);
@@ -111,9 +113,16 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           fields.argumentsLength = true;
           fields.arrayLikeLength = f.argc;
         }
-        if (op == "Rest") fields.length = f.args.size() > off ? f.args.size() - off : 0;
-        for (size_t i = off; i < f.args.size(); ++i) {
-          if (!available(f.args[i])) continue;
+        if (op == "Rest") fields.length = f.argc > off ? f.argc - off : 0;
+        size_t count = f.argc <= (1u << 20) ? f.argc : f.args.size();
+        for (size_t i = off; i < count; ++i) {
+          if (i >= f.args.size() || !available(f.args[i])) {
+            auto slot = f.slots.find(argumentSlot | i);
+            bool cut = (i < f.args.size() && f.args[i] == outside) ||
+                       (slot != f.slots.end() && slot->second == outside);
+            fields.missing(i - off, cut ? Unknown::WindowInput : f.gap);
+            continue;
+          }
           auto key = numericKey(i - off);
           auto range = f.expanded.at(i);
           fields.put(key, f.args[i], range ? 0 : identity(valuesOf(nodes_[f.args[i]])));
@@ -228,7 +237,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     if (!(trace_.header.options & ObjectIds)) {
       inputs = f.args;
       unknown = Unknown::Container;
-    } else if (!f.direct) unknown = f.gap;
+    } else if (!f.direct && !f.argc && f.gap != Unknown::WindowInput) unknown = f.gap;
   } else if (oneOf(op, {"SpreadCall", "SpreadEval", "StrictSpreadEval", "SpreadNew",
                         "SpreadSuperCall"})) {
     if (e.uses > 2) {
@@ -300,6 +309,10 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         if (unknown == Unknown::None)
           unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
         if (it != flow.properties.end()) {
+          if (!producer && unknown == Unknown::Heap && !key.truncatedLength) {
+            auto reason = it->second.missing(key.key);
+            if (reason != Unknown::None) unknown = reason;
+          }
           auto length = key.truncatedLength ? key.truncatedLength : key.key.size() / 2;
           for (auto& p : it->second.partial)
             if (p.writer > producer && p.matches(key.key, length)) {

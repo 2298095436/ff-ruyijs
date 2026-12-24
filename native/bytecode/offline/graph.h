@@ -124,6 +124,9 @@ class Fields {
   };
   std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
+  // Keep unavailable materialized arguments out of the writer table:
+  // neither a missing callback nor a cut slot is a usable graph ref.
+  std::vector<Unknown> missing_;
  public:
   // A preview can rule out a key, but cannot identify the last writer.
   // Keep colliding writes separate from exact fields and from one another.
@@ -142,7 +145,22 @@ class Fields {
   bool argumentsLength = false;
   uint64_t length = unknownLength;
   uint64_t arrayLikeLength = unknownLength;
+  void missing(size_t i, Unknown reason) {
+    if (i >= missing_.size()) missing_.resize(i + 1);
+    missing_[i] = reason;
+  }
+  Unknown missing(const string& key) const {
+    if (missing_.empty()) return Unknown::None;
+    auto i = indexKey(key);
+    return i < missing_.size() ? missing_[i] : Unknown::None;
+  }
+  void clearMissing(const string& key) {
+    if (missing_.empty()) return;
+    auto i = indexKey(key);
+    if (i < missing_.size()) missing_[i] = Unknown::None;
+  }
   void put(const string& key, Ref ref, uint64_t child = 0) {
+    clearMissing(key);
     auto [it, added] = positions_.try_emplace(key, writers_.size());
     if (added) {
       writers_.push_back(ref);
@@ -190,6 +208,7 @@ class Fields {
     return arg == arguments_.end() ? nullptr : &arg->second;
   }
   void erase(const string& key) {
+    clearMissing(key);
     if (lengthKey(key)) {
       arrayLikeLength = unknownLength;
       argumentsLength = false;
@@ -214,6 +233,7 @@ class Fields {
     for (auto& [key, i] : positions_) visit(key, writers_[i], children_[i]);
   }
   void truncate(uint64_t n) {
+    if (n < missing_.size()) missing_.resize(n);
     if (n < length) {
       std::erase_if(positions_, [&](auto& item) {
         auto i = indexKey(item.first);

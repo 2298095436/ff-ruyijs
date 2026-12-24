@@ -673,6 +673,52 @@ class BytecodeTests(unittest.TestCase):
             self.assertEqual(a.opaque, "native_gap")
             self.assertEqual(Analysis(index.trace(first=a.index)).nodes[a.index].opaque, "native_gap")
 
+    def test_materialized_argument_window(self):
+        cases = [
+            ("function f(){return arguments[1]} f.call(null,41,42)", "Arguments", "GetElem"),
+            ("function f(...r){return r[1]} f.apply(null,[41,42])", "Rest", "GetElem"),
+            ("function f(x,...r){return r.pop()} f.call(null,41,42)", "Rest", "Array.pop"),
+        ]
+        for i, (code, container, target) in enumerate(cases):
+            path = self.directory / f"materialized-{i}"
+            with self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval(code, filename=ROOT), 42)
+            index = Index(path)
+            index.build()
+            full = Analysis(Trace(path))
+            nodes = list(full.nodes.values())
+            read, = [n for n in nodes if target in (n.op, n.summary)]
+            self.assertFalse(read.opaque)
+            starts = [n.index for n in nodes if n.op == container or n.operand in ("apply", "call")
+                      and n.op == "Native"]
+            self.assertEqual(len(starts), 2)
+            for start in starts:
+                dest = self.directory / f"materialized-{i}-{start}.rbw"
+                index.extract(dest, first=start)
+                for view in (index.trace(first=start), Trace(dest)):
+                    part = Analysis(view)
+                    self.assertEqual(part.nodes[read.index].opaque, "window input", code)
+                    self.assertTrue(all(d >= start for d in part.nodes[read.index].deps))
+
+    def test_missing_and_retained_container_slots(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                function f(){return arguments[1]}
+                f.call(null,41,42);
+                JSON.stringify(42, function replacer(){return arguments[1]})
+            """, filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        nodes = list(Analysis(Trace(self.path)).nodes.values())
+        keep = next(n.index for n in nodes if n.op == "Int8" and n.values == (42,))
+        read, callback = [n for n in nodes if n.op == "GetElem"]
+        for start in (1, keep):
+            g = Analysis(index.trace(first=start))
+            self.assertFalse(g.nodes[read.index].opaque)
+            self.assertIn(keep, g.nodes[read.index].deps)
+            self.assertEqual(g.nodes[callback.index].opaque, "native_gap")
+        self.assertEqual(Analysis(index.trace(first=keep + 2)).nodes[read.index].opaque, "window input")
+
     def test_checkpoint_slot_evidence(self):
         with self.record() as ctx:
             ctx.eval("""
@@ -1188,6 +1234,7 @@ class BytecodeTests(unittest.TestCase):
                 graph = Analysis(trace)
                 get, = [node for node in graph.nodes.values() if node.op == "GetArg"]
                 self.assertEqual(get.deps, (y,))
+                self.assertFalse(any(r.get("unknown") == "window input" for r in graph.slice()))
                 self.assertEqual(graph.taint(sources=[i for i in (x, y) if i >= start])["reached"], [y])
                 self.assertEqual(graph.nodes[graph.returns[-1]].values, (38,))
         cut = Analysis(index.trace(first=y + 1))
