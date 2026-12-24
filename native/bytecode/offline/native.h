@@ -201,7 +201,9 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
     auto array = outer.argument(1);
     auto id = identity(array);
     if (argc > (1u << 20)) return false;
-    if (auto view = flow.memory.find(id); view && elementWidth(className(array))) {
+    if (!id && outer.literal.size() == argc) {
+      args = std::move(outer.literal);
+    } else if (auto view = flow.memory.find(id); view && elementWidth(className(array))) {
       if (view->length() != unknownLength && view->length() != argc) return false;
       auto& storage = flow.memory.stores[view->store];
       Refs writers;
@@ -223,6 +225,46 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
   }
   if (!outer.args.empty()) thisArg = outer.args.front();
   return true;
+}
+
+// Without stable ids, only use an unbroken chain of literal initializers
+// or this activation's own, unmodified arguments object.
+inline void Graph::literalArgs(const Event& e, const Activation& f, Boundary& call) const {
+  if (call.args.size() < 2 || !call.is("apply")) return;
+  auto ref = call.args[1];
+  bool local = false;
+  Refs literal;
+  while (available(ref)) {
+    auto& node = nodes_[ref];
+    if (node.frame != e.frame->id || node.native) return;
+    auto& code = e.frame->entry->code;
+    auto& op = e.stream->dict[code[node.pc]];
+    auto inputs = deps(node);
+    if (!local && op.name == "InitElemArray" && inputs.size() == 2 && op.length == 5) {
+      auto i = load<uint32_t>(code.data() + node.pc + 1);
+      if (i > (1u << 20)) return;
+      if (literal.empty()) literal.resize(i+1);
+      if (i >= literal.size() || literal[i]) return;
+      literal[i] = inputs.back();
+    } else if (op.name == "Arguments" && f.direct && !f.argumentsModified) {
+      call.literal = f.args;
+      if (e.frame->entry->flags & 2) {
+        for (size_t i = 0; i < call.literal.size(); ++i) {
+          auto it = f.slots.find(i | argumentSlot);
+          if (it != f.slots.end()) call.literal[i] = it->second;
+        }
+      }
+      return;
+    } else if (op.name == "NewArray") {
+      if (std::find(literal.begin(), literal.end(), 0) == literal.end())
+        call.literal = std::move(literal);
+      return;
+    } else if (oneOf(op.name, {"GetLocal", "SetLocal", "CheckLexical"}) && inputs.size() == 1)
+      local = true;
+    else return;
+    if (inputs.front() >= ref) break;
+    ref = inputs.front();
+  }
 }
 
 inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
@@ -258,6 +300,7 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.args.assign(inputs.begin() + 2, inputs.begin() + 2 + call.argc);
     }
   }
+  if (!(trace_.header.options & ObjectIds) && call.positional) literalArgs(e, f, call);
   call.node = add(e, scratch_, Unknown::Native, true);
   f.natives.push_back(std::move(call));
 }

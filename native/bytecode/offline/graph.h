@@ -176,7 +176,7 @@ struct Boundary {
   Data name, receiver, actuals;
   uint32_t argc = 0;
   Ref thisArg = 0;
-  Refs calls, args;
+  Refs calls, args, literal;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
   bool applyLength = false;
@@ -203,6 +203,7 @@ struct Mutation {
 struct Activation {
   Ref last = 0, result = 0, receiver = 0;
   bool direct = false, checkpoint = false, forwarded = false;
+  bool argumentsModified = false;
   Unknown gap = Unknown::Frame;
   uint32_t argc = 0;
   Ref asyncWriter = 0;
@@ -368,6 +369,7 @@ class Graph : public All {
 
   void op(const Event&, Flow&, Activation&);
   void native(const Event&, Flow&, Activation&);
+  void literalArgs(const Event&, const Activation&, Boundary&) const;
   void nativeEnd(const Event&, Flow&, Activation&);
   bool summarize(const Event&, Flow&, Boundary&);
   bool array(const Event&, Flow&, Boundary&);

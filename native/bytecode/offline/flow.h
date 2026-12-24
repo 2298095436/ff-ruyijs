@@ -263,6 +263,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
                         "InitElemArray", "InitElemInc", "SetElem", "StrictSetElem",
                         "DelProp", "StrictDelProp", "DelElem", "StrictDelElem"})) {
     auto field = property(e, num, atom);
+    if (className(e.inputs) == "Arguments") f.argumentsModified = true;
     if (field.object) {
       mutation = {op.find("Del") == string::npos ? Mutation::Write : Mutation::Delete,
                   std::move(field), 0};

@@ -410,6 +410,18 @@ class BytecodeTests(unittest.TestCase):
         arg, = [n for n in cut.nodes.values() if n.op == "GetArg"]
         self.assertEqual(arg.opaque, "window input")
 
+    def test_apply_without_ids(self):
+        for i, expr in enumerate(("f.apply(null,[41,42])", "g(41,42)", "f.call(null,41,42)")):
+            path = self.directory / f"literal-{i}"
+            with self.record(path, OBJECT_IDS=0) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function f(a,b){return b}
+                    function g(){return f.apply(null,arguments)}
+                """ + expr, filename=ROOT), 42)
+            g = Analysis(Trace(path))
+            src = [n.index for n in g.nodes.values() if n.op == "Int8"]
+            self.assertEqual(g.taint(sources=src)["reached"], src[1:])
+
     def test_checkpoint_slot_evidence(self):
         with self.record() as ctx:
             ctx.eval("""
