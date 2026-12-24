@@ -263,6 +263,23 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     if (n <= maxBytes / scale && !call.is("byteOffset")) view->bytes = n * scale;
     return finish("ArrayBuffer.metadata");
   }
+  if (view && owner == "ArrayBuffer" && type == owner && id && id != receiver &&
+      (call.is("transfer") || call.is("transferToFixedLength"))) {
+    auto bytes = optionalIndex(first, view->bytes);
+    if (view->bytes == unknownLength || bytes == unknownLength) return false;
+    if (call.positional && refs.size() > 2) refs.resize(2);
+    // Only the preserved prefix comes from the old store. Growth produces
+    // zeroes and detaches every existing view of the original buffer.
+    bool known = copyFrom(*view, 0, std::min(view->bytes, bytes), 1);
+    for (auto& [object, alias] : memory.views)
+      if (alias.store == view->store) alias.bytes = 0;
+    auto& copy = memory.create(id, bytes, 1, ref, false);
+    allocations_[{e.stream->id, id}] = ref;
+    memory.stores[id].buffer = id;
+    access(ref, "native_write", id, copy, 0, bytes);
+    return finish(call.is("transfer") ? "ArrayBuffer.transfer" : "ArrayBuffer.transferToFixedLength",
+                  known);
+  }
   if (view && id && (call.is("subarray") || call.is("slice")) &&
       owner == type && (width || type == "ArrayBuffer")) {
     auto length = view->length();

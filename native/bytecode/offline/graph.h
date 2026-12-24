@@ -249,6 +249,17 @@ class Fields {
     }
     length = n;
   }
+  void copyRange(Fields& result, uint64_t first, uint64_t last, uint64_t dest) const {
+    for (auto [i, reason] : missing_)
+      if (i >= first && i < last) result.missing(dest + i - first, reason);
+    each([&](const string& key, Ref writer, uint64_t child) {
+      auto i = indexKey(key);
+      if (i < first || i >= last) return;
+      auto name = numericKey(dest + i - first);
+      result.put(name, writer, child);
+      if (auto range = argument(key)) result.argument(name, *range);
+    });
+  }
   void shift(int64_t offset, bool reverse = false) {
     Fields after;
     after.partial = std::move(partial);

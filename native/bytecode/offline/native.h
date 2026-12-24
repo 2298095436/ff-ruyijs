@@ -7,7 +7,8 @@ namespace ruyijs::bytecode::offline {
 inline bool arrayMethod(const Boundary& call) {
   return className(call.receiver) == "Array" &&
          (call.is("push") || call.is("pop") || call.is("shift") || call.is("unshift") ||
-          call.is("join") || call.is("reverse") || call.is("slice"));
+          call.is("join") || call.is("reverse") || call.is("slice") ||
+          call.is("splice") || call.is("concat"));
 }
 
 // JSON.stringify uses a replacer array as a property list at every object
@@ -75,9 +76,18 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   auto& fields = flow.properties[id];
   if (borrowed && (!fields.own || fields.arrayLikeLength > UINT32_MAX)) return false;
   if (!call.calls.empty()) {
-    if (!borrowed && !call.is("join") && !call.is("slice")) fields = {};
     return false;
   }
+  auto putArgument = [&](Fields& dest, uint32_t index, size_t i, Bytes arg) {
+    auto key = numericKey(index);
+    if (available(call.args[i])) {
+      dest.put(key, call.args[i], identity(arg));
+      if (auto range = call.expanded.at(i)) dest.argument(key, range);
+    } else {
+      dest.erase(key);
+      dest.missing(index, call.args[i] == outside ? Unknown::WindowInput : Unknown::NativeGap);
+    }
+  };
   if (call.is("push") || call.is("unshift")) {
     auto end = natural(e.inputs);
     if (end > UINT32_MAX || end < call.argc) return false;
@@ -87,17 +97,10 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     auto start = call.is("push") ? end - call.argc : 0;
     Cursor cur(call.actuals);
     for (size_t i = 0; i < call.argc; ++i) {
-      auto key = numericKey(start + i);
-      auto child = identity(value(cur));
-      if (auto a = call.expanded.at(i)) {
-        fields.put(key, call.args[i]);
-        fields.argument(key, a);
-      } else if (available(call.args[i]))
-        fields.put(key, call.argc == 1 ? call.node : call.args[i], child);
-      else {
-        fields.erase(key);
-        fields.missing(start + i, call.args[i] == outside ? Unknown::WindowInput : Unknown::NativeGap);
-      }
+      auto arg = value(cur);
+      if (call.argc == 1 && available(call.args[i]) && !call.expanded.at(i))
+        fields.put(numericKey(start), call.node, identity(arg));
+      else putArgument(fields, start + i, i, arg);
     }
     summarized(call, call.is("push") ? "Array.push" : "Array.unshift", call.args);
     return true;
@@ -116,28 +119,78 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     return true;
   }
   if (length == unknownLength) return false;
-  if (call.is("slice")) {
+  if (call.is("concat")) {
     auto dest = identity(e.inputs);
     if (!dest || dest == id || className(e.inputs) != "Array" || !fields.own) return false;
-    auto first = relativeIndex(call.argument(0), fields.length, 0);
-    auto last = relativeIndex(call.argument(1), fields.length, fields.length);
-    if (first == unknownLength || last == unknownLength) return false;
     Fields result;
-    result.length = std::max(first, last) - first;
+    result.length = length;
     result.own = true;
-    for (auto [i, reason] : fields.missing())
-      if (i >= first && i < last) result.missing(i - first, reason);
-    fields.each([&](const string& key, Ref writer, uint64_t child) {
-      auto i = indexKey(key);
-      if (i < first || i >= last) return;
-      auto name = numericKey(i - first);
-      result.put(name, writer, child);
-      if (auto range = fields.argument(key)) result.argument(name, *range);
-    });
+    fields.copyRange(result, 0, length, 0);
+    Refs refs{call.thisArg};
+    Cursor cur(call.actuals);
+    for (size_t i = 0; i < call.argc; ++i) {
+      auto arg = value(cur);
+      if (className(arg) == "Array") {
+        auto it = flow.properties.find(identity(arg));
+        if (it == flow.properties.end() || !it->second.own ||
+            it->second.length > UINT32_MAX - result.length) return false;
+        auto start = result.length;
+        it->second.copyRange(result, 0, it->second.length, start);
+        result.length = start + it->second.length;
+        refs.push_back(call.args[i]);
+      } else {
+        if (!className(arg).empty() || result.length >= UINT32_MAX) return false;
+        putArgument(result, result.length, i, arg);
+      }
+    }
     flow.properties[dest] = std::move(result);
+    summarized(call, "Array.concat", refs);
+    return true;
+  }
+  if (call.is("slice") || call.is("splice")) {
+    bool splice = call.is("splice");
+    auto dest = identity(e.inputs);
+    // The optimized ignored-return splice need not allocate a result.
+    if (splice && className(e.inputs) != "Array" && e.frame->pc != noPc &&
+        e.stream->dict[e.frame->entry->code[e.frame->pc]].name == "CallIgnoresRv") dest = 0;
+    else if (!dest || dest == id || className(e.inputs) != "Array") return false;
+    if (!fields.own) return false;
+    auto first = relativeIndex(call.argument(0), fields.length, 0);
+    if (first == unknownLength) return false;
+    uint64_t last;
+    if (splice) {
+      auto count = call.argc < 2 ? (call.argc ? length - first : 0) : optionalIndex(call.argument(1), 0);
+      if (count == unknownLength) return false;
+      last = first + std::min(count, length - first);
+    } else {
+      last = relativeIndex(call.argument(1), fields.length, fields.length);
+      if (last == unknownLength) return false;
+      last = std::max(first, last);
+    }
+    if (dest) {
+      Fields result;
+      result.length = last - first;
+      result.own = true;
+      fields.copyRange(result, first, last, 0);
+      flow.properties[dest] = std::move(result);
+    }
+    if (splice) {
+      auto added = call.argc > 2 ? call.argc - 2 : 0;
+      Fields tail;
+      auto end = first + added + (length - last);
+      fields.copyRange(tail, last, length, 0);
+      fields.truncate(first);
+      Cursor cur(call.actuals);
+      for (size_t i = 0; i < call.argc; ++i) {
+        auto arg = value(cur);
+        if (i >= 2) putArgument(fields, first + i - 2, i, arg);
+      }
+      tail.copyRange(fields, 0, UINT32_MAX, first + added);
+      fields.length = end;
+    }
     Refs refs{call.thisArg};
     refs.insert(refs.end(), call.args.begin(), call.args.begin() + std::min<size_t>(2, call.argc));
-    summarized(call, "Array.slice", refs);
+    summarized(call, splice ? "Array.splice" : "Array.slice", refs);
     return true;
   }
   if (call.is("reverse")) {
@@ -175,10 +228,9 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
 inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   if (array(e, flow, call)) return true;
   if (auto id = identity(call.receiver); id && className(call.receiver) == "Array" &&
-      (arrayMethod(call) || call.is("sort") || call.is("splice") ||
-       call.is("fill") || call.is("copyWithin"))) {
-    if (!call.is("join") && !call.is("slice")) flow.properties[id] = {};
-    else flow.observe(call.inputs, call.receiver);
+      (arrayMethod(call) || call.is("sort") || call.is("fill") || call.is("copyWithin"))) {
+    flow.observe(call.inputs, call.receiver);
+    if (!call.is("join") && !call.is("slice") && !call.is("concat")) flow.properties[id] = {};
     return false;
   }
   if (call.calls.empty() && binary(e, flow, call)) return true;
@@ -252,6 +304,10 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   }
   auto dest = call.argument(0);
   auto targetId = identity(dest);
+  if (call.is("ToObject") && call.argc == 1 && targetId && identity(e.inputs) == targetId) {
+    summarized(call, "ToObject", call.args);
+    return true;
+  }
   if (targetId && ((call.is("assign") && identity(e.inputs) == targetId &&
                     (oneOf(className(dest), {"Object", "Array"}) || elementWidth(className(dest)))) ||
                    (call.copyProperties && className(dest) == "Object" &&
