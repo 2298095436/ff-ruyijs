@@ -19,8 +19,8 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
   };
   if (op(root) != "Add") return false;
   auto strip = [&](Ref ref) {
-    while (nodes_[ref].count == 1 && oneOf(op(ref), {"GetLocal", "SetLocal", "CheckLexical",
-             "GetArg", "SetArg", "GetAliasedVar", "SetAliasedVar"})) {
+    while (nodes_[ref].count == 1 && oneOf(op(ref), {"GetLocal", "SetLocal", "InitLexical",
+             "CheckLexical", "GetArg", "GetFrameArg", "SetArg", "GetAliasedVar", "SetAliasedVar"})) {
       auto next = deps(nodes_[ref])[0];
       if (next >= ref) break;
       ref = next;
@@ -31,20 +31,40 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
     auto output = valuesOf(nodes_[ref]);
     return tagged(output, Tag::String) ? load<uint32_t>(output.data()+1) : UINT32_MAX;
   };
+  // Follow only wrappers that forwarded a single target return. An
+  // explicit stop on a wrapper or argument initializer must stay visible.
+  auto character = [&](Ref call) -> Ref {
+    if (op(call) != "Call" || nodes_[call].count != 1) return 0;
+    auto r = deps(nodes_[call])[0];
+    while (r > call && nodes_[r].frame == end.frame && nodes_[r].count == 1 &&
+           nodes_[r].unknown == Unknown::None && !(walk.flags[r] & Walk::Input)) {
+      auto it = summaries_.find(r);
+      if (it == summaries_.end()) break;
+      if (it->second == "String.fromCharCode") return r;
+      if (!oneOf(it->second, {"Function.call", "Function.apply"})) break;
+      auto next = deps(nodes_[r])[0];
+      if (next <= r) break;
+      r = next;
+    }
+    return 0;
+  };
   Ref at = root, base = 0, prefix = 0;
   CharRun run;
   std::unordered_set<Ref> seen;
   while (at && nodes_[at].pc == end.pc && op(at) == "Add" && nodes_[at].count == 2) {
     auto pair = deps(nodes_[at]);
     auto left = pair[0], right = strip(pair[1]);
-    if (left >= at || length(left) == UINT32_MAX || length(at) != length(left) + 1 ||
-        op(right) != "Call" || nodes_[right].count != 1) break;
-    auto native = deps(nodes_[right])[0];
-    auto it = summaries_.find(native);
-    if (it == summaries_.end() || it->second != "String.fromCharCode" ||
-        (walk.flags[native] & Walk::Input) || nodes_[native].count != 1 ||
-        nodes_[native].unknown != Unknown::None) break;
+    if (left >= at || length(left) == UINT32_MAX || length(at) != length(left) + 1) break;
+    auto native = character(right);
+    if (!native) break;
     auto elem = strip(deps(nodes_[native])[0]);
+    // apply(null, [code]) records the array initializer as the slot's
+    // writer. Ignore the allocation only for a fresh single-element literal.
+    if (op(elem) == "InitElemArray" && nodes_[elem].count == 2) {
+      auto init = deps(nodes_[elem]);
+      if (op(init[0]) != "NewArray" || nodes_[init[0]].count) break;
+      elem = strip(init[1]);
+    }
     auto ch = valuesOf(nodes_[native]);
     double code;
     if (!completeString(ch) || ch[5] != 1 ||

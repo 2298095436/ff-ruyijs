@@ -348,6 +348,10 @@ class BytecodeTests(unittest.TestCase):
             ("let v=[a,b];Object.defineProperty(v,'length',{value:1});return v.pop()", 42, [0]),
             ("let v=[a,b];Object.defineProperty(v,'0',{value:b});return v.join('')", "4242", [1]),
             ("let v=[a,b];Object.assign(v,{0:b});return v[0]", 42, [1]),
+            ("let v=[a,b];Object.assign(v,{length:1});return v.pop()", 42, [0]),
+            ("let v=[a];Object.assign(v,{length:1,1:b});return v.join()", "42", [0]),
+            ("let v=[a];Object.assign(v,{length:0},{0:b});return JSON.stringify(v)", "[42]", [1]),
+            ("let o={};Object.assign(o,{0:a,1:b,length:1});return Array.prototype.pop.call(o)", 42, [0]),
             ("let v=[a,b];v.length='1';return v.pop()", 42, [0]),
             ("let v=new Uint8Array([a,b]);Object.defineProperty(v,0,{value:b});return v[0]", 42, [1]),
             ("let v=new Uint8Array([a,b]);Object.assign(v,{0:b});return v[0]", 42, [1]),
@@ -1027,6 +1031,34 @@ class BytecodeTests(unittest.TestCase):
             self.assertTrue(all(i in visible for r in rows for i in r["inputs"]))
             self.assertEqual(set(visible), g.backwards(stop_at=[stop], fold=True))
         self.assertEqual(list(g.slice()), raw)
+
+    def test_forwarded_char_code_concat(self):
+        for i, body in enumerate((
+                "let code=a[i]; const ch=String.fromCharCode(code); s+=ch",
+                "s+=String.fromCharCode.call(null,a[i])",
+                "s+=String.fromCharCode.apply(null,[a[i]])",
+                "s+=Function.prototype.call.call(String.fromCharCode,null,a[i])")):
+            path = self.directory / f"forwarded-code-{i}"
+            with self.subTest(body=body), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function run() {
+                        const a=new Uint8Array([65,66,67,68,69,70,71]); let s='>';
+                        for(let i=0;i<a.length;i++){""" + body + """}
+                        return s;
+                    }
+                    run()
+                """, filename=ROOT), ">ABCDEFG")
+            graph = Analysis(Trace(path))
+            raw = list(graph.slice())
+            run, = [r for r in graph.slice(fold=True) if r["op"] == "CharCodeConcat"]
+            self.assertEqual((run["count"], run["memory"]["bytes"]), (7, 7))
+            for kind in ("GetElem", "InitLexical", "InitElemArray", "Native", "Call", "NewArray"):
+                ids = [r["id"] for r in raw if r["op"] == kind]
+                if not ids:
+                    continue
+                stop = ids[len(ids)//2]
+                visible = {r["id"]: r["op"] for r in graph.slice(stop_at=[stop], fold=True)}
+                self.assertEqual(visible.get(stop), "Input", (body, kind))
 
     def test_char_code_sources(self):
         for expr, field, expected in (("a[i]", "start_index", 0), ("i+65", "start_code", 65)):

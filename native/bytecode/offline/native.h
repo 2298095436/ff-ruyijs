@@ -354,6 +354,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         target.partial.push_back(p);
         refs.push_back(p.writer);
       }
+      bool setLength = false;
       it->second.each([&](const string& key, Ref writer, uint64_t child) {
         if (!it->second.enumerable(key) || (excluded && excluded->get(key)) ||
             (className(src) == "Array" && lengthKey(key))) return;
@@ -361,12 +362,27 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
           if (view->covers(i * view->width, view->width))
             elements[i] = writer;
         } else {
-          if (className(dest) == "Array" && lengthKey(key)) target = {};
+          if (lengthKey(key)) setLength = true;
           target.put(key, writer, child);
           if (auto range = it->second.argument(key)) target.argument(key, *range);
         }
         refs.push_back(writer);
       });
+      if (setLength) {
+        // Enumerable array indices precede string keys in each source.
+        // Apply length last, even if the field table iterates it first.
+        auto length = it->second.arrayLikeLength;
+        if (className(dest) == "Array") {
+          if (length > UINT32_MAX) {
+            target = {};
+            return false;
+          }
+          target.truncate(length);
+          target.enumerable(string("l\0e\0n\0g\0t\0h\0", 12), false);
+        } else {
+          target.arrayLikeLength = length;
+        }
+      }
     }
     if (!elements.empty()) {
       auto& copy = transfers_[call.node];
