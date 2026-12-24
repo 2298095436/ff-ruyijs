@@ -445,6 +445,46 @@ class BytecodeTests(unittest.TestCase):
             src = [n.index for n in g.nodes.values() if n.op == "Int8"]
             self.assertEqual(g.taint(sources=src)["reached"], src[1:])
 
+    def test_forwarded_window_evidence(self):
+        for name, invocation in (("call", "f.call(42,41,42)"), ("apply", "f.apply(42,[41,42])")):
+            path = self.directory / name
+            with self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("""
+                    function f(x,y,z) { 'use strict'; return this+y+(z===undefined); }
+                """ + invocation, filename=ROOT), 85)
+            rows = list(Trace(path))
+            whole = Analysis(Trace(path))
+            receiver, arg, missing = [r for r in whole.nodes.values()
+                                      if r.op in ("FunctionThis", "GetArg", "GetFrameArg")]
+            self.assertTrue(receiver.deps and arg.deps)
+            self.assertEqual(missing.opaque, "unmodeled_frame_input")
+            index = Index(path)
+            index.build()
+            starts = [e["index"] for e in rows if e.get("op") == "Call" or
+                      e["kind"] in ("native", "arguments") or (e["kind"] == "enter" and e["caller"])]
+            for start in starts + [receiver.index, arg.index]:
+                window = self.directory / f"{name}-{start}.rbw"
+                index.extract(window, first=start)
+                for t in (index.trace(first=start), Trace(window)):
+                    cut = Analysis(t)
+                    for r in (receiver, arg):
+                        if r.index >= start:
+                            self.assertEqual(cut.nodes[r.index].opaque, "window input", (name, start, r))
+                            self.assertFalse(cut.nodes[r.index].deps)
+                    self.assertEqual(cut.nodes[missing.index].opaque, "unmodeled_frame_input")
+
+    def test_callback_is_not_a_cut_argument(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("JSON.stringify({x:42},function replace(k,v){return v})", filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        whole = Analysis(Trace(self.path))
+        args = [r for r in whole.nodes.values() if r.op == "GetArg"]
+        self.assertTrue(args)
+        for a in args:
+            self.assertEqual(a.opaque, "native_gap")
+            self.assertEqual(Analysis(index.trace(first=a.index)).nodes[a.index].opaque, "native_gap")
+
     def test_checkpoint_slot_evidence(self):
         with self.record() as ctx:
             ctx.eval("""

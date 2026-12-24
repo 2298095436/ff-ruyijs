@@ -31,6 +31,10 @@ inline Data copyBytes(Bytes v) { return {v.begin(), v.end()}; }
 inline bool oneOf(string_view name, std::initializer_list<string_view> names) {
   return std::find(names.begin(), names.end(), name) != names.end();
 }
+inline bool callOp(string_view op) {
+  return oneOf(op, {"Call", "CallContent", "CallIgnoresRv", "CallIter", "CallContentIter",
+                    "New", "NewContent", "SuperCall"});
+}
 
 struct Opcode {
   string name;
@@ -96,6 +100,7 @@ struct Frame : FrameState {
 };
 
 inline constexpr uint32_t argumentSlot = 1u << 31, returnSlot = UINT32_MAX;
+inline constexpr uint32_t receiverSlot = UINT32_MAX - 1;
 
 struct Stream {
   uint32_t id = 0, pid = 0, sequence = 0, lastId = 0;
@@ -104,6 +109,9 @@ struct Stream {
   std::unordered_map<uint32_t, Script> scripts;
   std::vector<Frame> frames;
   std::vector<NativeState> natives;
+  // Forwarded positions with a proven producer preceding the window. No
+  // original argument values or graph references cross the boundary.
+  std::map<uint32_t, std::vector<uint32_t>> cutArguments;
   Args args{};
   bool closed = false;
   std::array<uint64_t, 5> counters{};

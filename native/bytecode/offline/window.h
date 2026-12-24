@@ -70,6 +70,7 @@ class Extract : public All {
   }
 
  public:
+  static constexpr bool checkArguments = true;
   Extract(const string& path, const Data& dictionary) : output_(path), dictionary_(dictionary) {
     output_.file.put(h_);
     chunk_.reserve(kBlockBytes);
@@ -95,6 +96,15 @@ class Extract : public All {
 
   void end(Trace& t) {
     flush();
+    auto& cuts = t.streams.at(h_.stream).cutArguments;
+    if (!cuts.empty()) {
+      h_.version = 3;
+      for (auto& [frame, slots] : cuts) {
+        append(state_, frame);
+        append(state_, uint32_t(slots.size()));
+        for (auto slot : slots) append(state_, slot);
+      }
+    }
     auto defs = dictionary(t);
     h_.events = t.events;
     h_.state = state_.size();
@@ -115,7 +125,7 @@ template <class Visitor>
 Pass readWindow(File& file, Trace& t, Visitor& out) {
   auto before = file.id();
   auto h = file.get<WindowHeader>("incomplete window header");
-  require(!std::memcmp(h.magic, WindowHeader{}.magic, 8) && (h.version == 1 || h.version == 2) &&
+  require(!std::memcmp(h.magic, WindowHeader{}.magic, 8) && h.version >= 1 && h.version <= 3 &&
           !h.reserved && h.first && h.first <= h.last && h.last <= (1ULL << 38) &&
           h.events && h.events <= h.last - h.first + 1 && h.blocks && h.blocks <= h.events,
           "invalid window header");
@@ -134,6 +144,20 @@ Pass readWindow(File& file, Trace& t, Visitor& out) {
   auto& s = t.stream(h.stream, h.pid);
   Cursor checkpoint(state);
   restore(s, checkpoint);
+  if (h.version == 3) {
+    while (checkpoint.left()) {
+      auto id = checkpoint.get<uint32_t>(), count = checkpoint.get<uint32_t>();
+      require(id && count && count <= checkpoint.left()/4 && !s.cutArguments.contains(id),
+              "invalid forwarded arguments");
+      auto& slots = s.cutArguments[id];
+      slots.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        auto slot = checkpoint.get<uint32_t>();
+        require(slot == receiverSlot || slot < argumentSlot, "invalid forwarded slot");
+        slots.push_back(slot);
+      }
+    }
+  }
   checkpoint.finish();
   out.start(t, s);
   file.seek(sizeof(h));

@@ -180,7 +180,11 @@ inline void Trace::decode(Event& e) {
       f.task = task;
       f.enter = e.index;
       f.argc = argc;
-      f.direct = flags & 4;
+      if (flags & 4) {
+        auto& parentFrame = s.frames[s.frames.size() - 2];
+        if (parentFrame.pc != noPc)
+          f.direct = callOp(s.dict[parentFrame.entry->code[parentFrame.pc]].name);
+      }
       f.before = s.ops;
       if (argc) s.args = {id, 0, argc};
       if (flags & 1) value(cur);

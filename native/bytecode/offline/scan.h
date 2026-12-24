@@ -44,6 +44,7 @@ class [[nodiscard]] Pass {
 
 struct All {
   static constexpr bool prefetch = true;
+  static constexpr bool checkArguments = false;
   void start(Trace&, Stream&) {}
   void block(Trace&, Stream&, uint64_t, Bytes) {}
   void record(const Event&) {}

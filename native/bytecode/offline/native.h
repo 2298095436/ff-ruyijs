@@ -4,11 +4,6 @@
 
 namespace ruyijs::bytecode::offline {
 
-inline bool callOp(string_view op) {
-  return oneOf(op, {"Call", "CallContent", "CallIgnoresRv", "CallIter", "CallContentIter",
-                    "New", "NewContent", "SuperCall"});
-}
-
 inline bool arrayMethod(const Boundary& call) {
   return className(call.receiver) == "Array" &&
          (call.is("push") || call.is("pop") || call.is("shift") || call.is("unshift") ||

@@ -26,6 +26,7 @@ inline void Graph::enter(const Event& e, Flow& flow) {
     if (forward(flow, call, argc, e.record.bytes.subspan(24), child.receiver, child.args,
                 child.expanded))
       child.forwarded = child.direct = true;
+    applyCut(child, *e.stream, e.frame->id);
     return;
   }
   if (!(e.record.flags & 4) || !caller.called.empty()) return;
@@ -210,7 +211,9 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       if (!argumentBytes(Ref(nodes_.size()), *f.expanded, arg, 1, inputs))
         unknown = Unknown::NativeGap;
     } else if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
-    else if (arg < f.args.size() && f.args[arg] == outside) unknown = Unknown::WindowInput;
+    else if ((arg < f.args.size() && f.args[arg] == outside) ||
+             (arg < f.argc && f.slots.contains(arg | argumentSlot) &&
+              f.slots.at(arg | argumentSlot) == outside)) unknown = Unknown::WindowInput;
     else unknown = arg < f.argc ? f.gap : Unknown::Argument;
   } else if (op == "GetGName" || op == "GetName") {
     if (completeString(atom)) {

@@ -417,8 +417,20 @@ class Graph : public All {
   void enter(const Event&, Flow&);
   void leave(const Event&, Flow&);
   void commit(const Event&, Flow&, Activation&);
+  static void applyCut(Activation& f, const Stream& s, uint32_t frame) {
+    auto it = s.cutArguments.find(frame);
+    if (it == s.cutArguments.end()) return;
+    for (auto slot : it->second) {
+      if (slot == receiverSlot) {
+        if (!f.receiver) f.receiver = outside;
+      } else if (slot < f.argc && (slot >= f.args.size() || !f.args[slot])) {
+        f.slots[argumentSlot | slot] = outside;
+      }
+    }
+  }
 
  public:
+  static constexpr bool checkArguments = true;
   Graph(Trace& t, uint64_t maxNodes) : trace_(t), maxNodes_(maxNodes) {
     require(maxNodes && maxNodes < UINT32_MAX, "max_nodes must be in [1, 4294967294]");
   }
@@ -426,6 +438,19 @@ class Graph : public All {
   size_t size() const { return nodes_.size() - 1; }
   const Node& node(Ref r) const { return nodes_.at(r); }
   const Refs& returns() const { return returns_; }
+
+  void noteCut(Stream& s, uint64_t start, bool entering) const {
+    auto& frames = flows_.at(s.id).frames;
+    auto prior = [&](Ref r) { return available(r) && nodes_[r].index < start; };
+    for (size_t i = entering ? frames.size()-1 : 0; i < frames.size(); ++i) {
+      auto& f = frames[i];
+      if (!f.forwarded) continue;
+      auto id = s.frames[i].id;
+      if (prior(f.receiver)) s.cutArguments[id].push_back(receiverSlot);
+      for (size_t k = 0; k < f.args.size(); ++k)
+        if (prior(f.args[k])) s.cutArguments[id].push_back(k);
+    }
+  }
   Edges deps(const Node& n) const { return Edges(edges_).subspan(n.first, n.count); }
   Bytes valuesOf(const Node& n, Bytes* name = nullptr) const {
     auto b = Bytes(outputs_).subspan(n.output, n.size);
@@ -457,6 +482,7 @@ class Graph : public All {
       if (!prior.caller || !j) continue;
       if (!frames[j-1].natives.empty()) f.gap = Unknown::NativeGap;
       else if (prior.direct) f.gap = Unknown::WindowInput;
+      applyCut(f, s, prior.id);
     }
   }
 

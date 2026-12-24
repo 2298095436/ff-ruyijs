@@ -1,6 +1,7 @@
 #pragma once
 
 #include "index.h"
+#include "flow.h"
 
 namespace ruyijs::bytecode::offline {
 
@@ -131,21 +132,36 @@ template <class Visitor>
 Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
   auto& s = t.streams.at(w.stream);
   const BlockRow* begin = nullptr;
+  const BlockRow* previous = nullptr;
   for (auto& r : rows_) {
     if (r.block.stream != w.stream || r.state == UINT64_MAX) continue;
     if (w.startOp ? r.ops >= w.startOp : r.events >= w.first) break;
+    previous = begin;
     begin = &r;
   }
   if (!begin && !w.startOp)
     for (auto& r : rows_)
       if (r.block.stream == w.stream) { begin = &r; break; }
   require(begin && begin->state < states_.size(), "no matching blocks");
+  if constexpr (Visitor::checkArguments) {
+    // Include one preceding checkpoint so a cut near a block boundary
+    // still sees the call operands. Each stride is at most 1 MiB per stream.
+    if (previous && (t.header.options & Natives)) begin = previous;
+  }
   Cursor state(Bytes(states_).subspan(begin->state));
   restore(s, state);
   Data{}.swap(states_);
   t.window = s.id;
   t.status = "reading";
   WindowReferences refs;
+  std::unique_ptr<Graph> context;
+  uint64_t first = 0;
+  if constexpr (Visitor::checkArguments) {
+    if ((t.header.options & Natives) && (t.header.options & Force)) {
+      context = std::make_unique<Graph>(t, UINT32_MAX - 1);
+      context->start(t, s);
+    }
+  }
   std::array<uint8_t, kBlockBytes> buffer;
   bool started = false, done = false;
   for (auto r = begin; !done && r != rows_.data() + rows_.size(); ++r) {
@@ -172,6 +188,9 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
       if (!started && (w.startOp ? rec.kind == Kind::Op && s.ops == w.startOp - 1
                                  : index >= w.first)) {
         started = true;
+        first = index;
+        if (s.frames.empty()) context.reset();
+        if (context) context->noteCut(s, first, false);
         for (auto& f : s.frames) refs.frame(f);
         out.start(t, s);
       }
@@ -180,6 +199,14 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
       e.stream = &s;
       e.index = index;
       t.decode(e);
+      if (context) {
+        // A native entry, argument chunks and target Enter may straddle
+        // the cut. Stop after the first target or a bounded lookahead.
+        context->record(e);
+        if (started && rec.kind == Kind::Enter) context->noteCut(s, first, true);
+        if (started && (rec.kind == Kind::Enter || rec.kind == Kind::Leave ||
+                        index - first >= 4096)) context.reset();
+      }
       if (started) {
         if (!counted) { ++t.blocks; counted = true; }
         refs.include(e);
