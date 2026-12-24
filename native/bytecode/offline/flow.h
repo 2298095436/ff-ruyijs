@@ -123,6 +123,7 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         if (fields.length != unknownLength && field.key == string("l\0e\0n\0g\0t\0h\0", 12))
           fields.truncate(mutation.length);
         fields.put(field.key, f.last, mutation.child);
+        if (op == "InitHiddenProp" || op == "InitHiddenElem") fields.enumerable(field.key, false);
         break;
       }
       case Mutation::Delete:

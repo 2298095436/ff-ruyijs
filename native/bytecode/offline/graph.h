@@ -102,6 +102,7 @@ class Fields {
   std::unordered_map<string, size_t> positions_;
   Refs writers_;
   std::vector<uint64_t> children_;
+  std::vector<bool> hidden_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
  public:
   bool own = false;
@@ -111,6 +112,7 @@ class Fields {
     if (added) {
       writers_.push_back(ref);
       children_.push_back(child);
+      hidden_.push_back(false);
     } else {
       writers_[it->second] = ref;
       children_[it->second] = child;
@@ -120,6 +122,13 @@ class Fields {
       auto i = indexKey(key);
       if (i != unknownLength) length = std::max(length, i + 1);
     }
+  }
+  bool enumerable(const string& key) const {
+    auto it = positions_.find(key);
+    return it != positions_.end() && !hidden_[it->second];
+  }
+  void enumerable(const string& key, bool visible) {
+    hidden_[positions_.at(key)] = !visible;
   }
   void argument(const string& key, const ArgumentRange& range) {
     arguments_[positions_.at(key)] = range;
@@ -172,6 +181,7 @@ class Fields {
       if (i != unknownLength && int64_t(i) + offset < 0) return;
       auto dest = i == unknownLength ? key : numericKey(i + offset);
       after.put(dest, ref, child);
+      if (!enumerable(key)) after.enumerable(dest, false);
       if (auto a = argument(key)) after.argument(dest, *a);
     });
     *this = std::move(after);
@@ -245,7 +255,8 @@ struct Flow {
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
-  bool collect(Observations& inputs, uint64_t id, bool arrayOnly) const {
+  template<class ReadView>
+  bool collect(Observations& inputs, uint64_t id, bool arrayOnly, ReadView readView) const {
     bool known = true;
     std::vector<uint64_t> pending{id};
     std::unordered_set<uint64_t> seen;
@@ -253,20 +264,23 @@ struct Flow {
       auto object = pending.back();
       pending.pop_back();
       if (!seen.insert(object).second) continue;
+      auto view = memory.views.find(object);
+      bool typed = view != memory.views.end() && view->second.indexed;
+      if (typed && !readView(object, view->second)) known = false;
       auto it = properties.find(object);
       if (it == properties.end()) {
-        known = false;
+        if (!typed) known = false;
         continue;
       }
       auto& fields = it->second;
-      if (!fields.own) known = false;
+      if (!fields.own && !typed) known = false;
       size_t count = 0;
       fields.each([&](auto& key, Ref ref, uint64_t child) {
         if (fields.length != unknownLength || arrayOnly) {
           auto index = indexKey(key);
           if (index >= fields.length) return;
           ++count;
-        }
+        } else if (!fields.enumerable(key)) return;
         if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
         if (child) pending.push_back(child);
       });
@@ -313,6 +327,7 @@ class Graph : public All {
   std::unordered_map<Ref, Transfer> transfers_;
   std::map<std::pair<uint32_t, uint64_t>, Ref> allocations_;
   std::unordered_map<Ref, std::vector<ByteSource>> reads_;
+  std::unordered_map<Ref, std::vector<uint64_t>> observedStores_;
   std::map<std::pair<uint32_t, uint64_t>, uint64_t> buffers_;
 
   void access(Ref ref, string_view kind, uint64_t object, const View& view,
@@ -391,6 +406,17 @@ class Graph : public All {
   void nativeEnd(const Event&, Flow&, Activation&);
   bool summarize(const Event&, Flow&, Boundary&);
   bool array(const Event&, Flow&, Boundary&);
+  bool collect(Flow& flow, Ref node, Observations& inputs, uint64_t object, bool join) {
+    return flow.collect(inputs, object, join, [&](uint64_t, const View& v) {
+      if (v.bytes == unknownLength) return false;
+      observedStores_[node].push_back(v.store);
+      Refs refs;
+      bool known = readBytes(flow, node, v, 0, v.bytes, refs);
+      for (auto ref : refs)
+        if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
+      return known;
+    });
+  }
   bool binary(const Event&, Flow&, Boundary&);
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;

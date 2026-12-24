@@ -29,8 +29,9 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
     if (it != allocations_.end() && it->second != walk.root) select(it->second);
   };
   for (auto r : loads) {
-    auto& a = accesses_.at(r);
-    allocation(nodes_[r].stream, a.store);
+    if (auto it = observedStores_.find(r); it != observedStores_.end()) {
+      for (auto store : it->second) allocation(nodes_[r].stream, store);
+    } else allocation(nodes_[r].stream, accesses_.at(r).store);
     auto it = reads_.find(r);
     if (it != reads_.end()) pending.insert(pending.end(), it->second.begin(), it->second.end());
   }
@@ -104,7 +105,8 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
         if (auto it = walk.selected.find(ref); it != walk.selected.end()) d = it->second;
       } else if (!transfers_.empty()) {
         auto it = accesses_.find(ref);
-        if (it != accesses_.end() && oneOf(it->second.kind, {"read", "read_range"}))
+        if ((it != accesses_.end() && oneOf(it->second.kind, {"read", "read_range"})) ||
+            observedStores_.contains(ref))
           loads.push_back(ref);
       }
       stack.insert(stack.end(), d.begin(), d.end());

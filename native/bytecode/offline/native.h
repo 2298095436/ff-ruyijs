@@ -53,9 +53,9 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   }
   if (call.is("join")) {
     Observations elements;
-    bool known = flow.collect(elements, id, true);
+    bool known = collect(flow, call.node, elements, id, true);
     Refs refs{call.thisArg};
-    if (!call.args.empty()) refs.push_back(call.args.front());
+    if (!call.args.empty() && fields.length > 1) refs.push_back(call.args.front());
     refs.insert(refs.end(), elements.writes.begin(), elements.writes.end());
     summarized(call, "Array.join", refs, known ? Unknown::None : Unknown::NativeGap);
     return true;
@@ -97,7 +97,13 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     // SpiderMonkey's self-hosted DefineProperty passes the descriptor
     // flags followed by the value/getter and the setter.
     auto flags = natural(call.argument(2));
-    constexpr uint32_t data = 0x100, accessor = 0x200;
+    constexpr uint32_t data = 0x100, accessor = 0x200, visible = 1, hidden = 8;
+    bool enumerable = (flags & visible) || (!(flags & hidden) && fields.enumerable(key.key));
+    if (!(flags & (data | accessor)) && fields.get(key.key)) {
+      fields.enumerable(key.key, enumerable);
+      summarized(call, "Object.defineProperty", Edges(call.args).first(3));
+      return true;
+    }
     if ((flags & (data | accessor)) != data || !available(call.args[3]) ||
         tagged(call.argument(3), Tag::Undefined)) {
       fields.erase(key.key);
@@ -105,6 +111,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       return false;
     }
     fields.put(key.key, call.node, identity(call.argument(3)));
+    fields.enumerable(key.key, enumerable);
     summarized(call, "Object.defineProperty", Edges(call.args).first(4));
     return true;
   }
@@ -123,6 +130,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         return false;
       }
       it->second.each([&](const string& key, Ref writer, uint64_t child) {
+        if (!it->second.enumerable(key)) return;
         target.put(key, writer, child);
         refs.push_back(writer);
       });
@@ -163,7 +171,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     auto first = call.argument(0);
     Observations data;
     bool known = className(first).empty() ||
-                 (identity(first) && flow.collect(data, identity(first), false));
+                 (identity(first) && collect(flow, call.node, data, identity(first), false));
     Refs refs = call.args;
     refs.insert(refs.end(), data.writes.begin(), data.writes.end());
     if (call.argc > 1 && !className(call.argument(1)).empty()) known = false;

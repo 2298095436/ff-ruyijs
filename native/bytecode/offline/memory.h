@@ -18,6 +18,7 @@ inline unsigned elementWidth(string_view type) {
 struct View {
   uint64_t store = 0, offset = 0, bytes = unknownLength;
   unsigned width = 1;
+  bool indexed = false;
   uint64_t length() const { return bytes == unknownLength ? unknownLength : bytes / width; }
   bool covers(uint64_t start, uint64_t size) const {
     return offset <= maxBytes && start <= maxBytes - offset && size <= maxBytes - offset - start &&
@@ -92,8 +93,8 @@ struct Memory {
     if (fresh) stores[id].buffer = id;
     return it->second;
   }
-  View& create(uint64_t id, uint64_t bytes, unsigned width, uint32_t writer) {
-    auto& v = views[id] = View{id, 0, bytes, width};
+  View& create(uint64_t id, uint64_t bytes, unsigned width, uint32_t writer, bool indexed = true) {
+    auto& v = views[id] = View{id, 0, bytes, width, indexed};
     stores[id].write(0, bytes == unknownLength ? maxBytes : bytes, writer);
     return v;
   }

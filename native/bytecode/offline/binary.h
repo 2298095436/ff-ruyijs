@@ -155,7 +155,8 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
         if (length > maxBytes / width || !buffer.covers(offset, length * width)) return false;
         bytes = length * width;
       } else if (buffer.bytes != unknownLength) bytes = buffer.bytes - offset;
-      auto& v = memory.views[id] = {buffer.store, buffer.offset + offset, bytes, width};
+      auto& v = memory.views[id] = {buffer.store, buffer.offset + offset, bytes, width,
+                                    type != "DataView"};
       access(ref, "view", id, v, 0, bytes);
       return finish(type == "DataView" ? "DataView.view" : "TypedArray.view");
     }
@@ -203,12 +204,12 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto bytes = (std::max(begin, end) - begin) * view->width;
     if (!view->covers(offset, bytes)) return false;
     if (call.is("subarray")) {
-      auto& sub = memory.views[id] = View{view->store, view->offset + offset, bytes, view->width};
+      auto& sub = memory.views[id] = View{view->store, view->offset + offset, bytes, view->width, true};
       access(ref, "view", id, sub, 0, bytes);
       return finish("TypedArray.subarray");
     }
     bool known = copyFrom(*view, offset, bytes, view->width);
-    auto& copy = memory.create(id, bytes, view->width, ref);
+    auto& copy = memory.create(id, bytes, view->width, ref, type != "ArrayBuffer");
     allocations_[{e.stream->id, id}] = ref;
     if (type == "ArrayBuffer") memory.stores[id].buffer = id;
     access(ref, "native_write", id, copy, 0, bytes);
