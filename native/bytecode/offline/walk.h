@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flow.h"
+#include "concat.h"
 
 namespace ruyijs::bytecode::offline {
 
@@ -14,7 +14,7 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
   Ref root = sink ? find(sink) : returns_.empty() ? 0 : returns_.back();
   if (!sink && !root && trace_.window) root = Ref(size());
   require(root, "choose the index of an op or native event in the selected window");
-  Walk walk{{}, root, fold};
+  Walk walk{{}, root, fold, {}};
   auto& flags = walk.flags;
   flags.resize(nodes_.size());
   for (auto id : inputs) {
@@ -38,7 +38,7 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
     if (flags[ref] & Walk::Seen) continue;
     flags[ref] |= Walk::Seen;
     if ((flags[ref] & Walk::Input) || (fold && (flags[ref] & Walk::Constant))) continue;
-    auto d = deps(nodes_[ref]);
+    auto d = fold && charRun(walk, ref) ? Edges(walk.runs.at(ref).refs) : deps(nodes_[ref]);
     stack.insert(stack.end(), d.begin(), d.end());
   }
   return walk;
@@ -72,7 +72,13 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
   bool input = walk && (walk->flags[ref] & Walk::Input);
   bool constant = walk ? walk->flags[ref] & Walk::Constant : n.constant;
   bool collapse = constant && walk && walk->fold;
+  const CharRun* run = nullptr;
+  if (walk && !walk->runs.empty()) {
+    auto it = walk->runs.find(ref);
+    if (it != walk->runs.end()) run = &it->second;
+  }
   string_view name = input ? "Input" : collapse ? "Const" : n.native ? "Native" : string_view(op->name);
+  if (run) name = "CharCodeConcat";
   Json j;
   j.raw("{\"id\":").num(n.index).raw(",\"stream\":").num(n.stream)
       .raw(",\"frame\":").num(n.frame).raw(",\"script\":").num(n.script)
@@ -80,7 +86,7 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
       .raw(",\"op\":").str(name).raw(",\"inputs\":[");
   if (!input && !collapse) {
     bool comma = false;
-    for (auto dep : deps(n)) {
+    for (auto dep : run ? Edges(run->refs) : deps(n)) {
       j.comma(comma).num(nodes_[dep].index);
       comma = true;
     }
@@ -95,8 +101,11 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
   if (constant) j.raw(",\"constant\":").js(output);
   if (auto it = summaries_.find(ref); it != summaries_.end())
     j.raw(",\"summary\":").str(it->second);
-  if (auto it = accesses_.find(ref); it != accesses_.end()) {
-    auto& a = it->second;
+  if (run)
+    j.raw(",\"count\":").num(run->count).raw(",\"first\":").num(nodes_[run->first].index)
+        .raw(",\"summary\":\"String.fromCharCode\"");
+  if (auto it = accesses_.find(ref); run || it != accesses_.end()) {
+    auto& a = run ? run->range : it->second;
     j.raw(",\"memory\":{\"kind\":").str(a.kind).raw(",\"object\":").num(a.object)
         .raw(",\"offset\":").num(a.offset);
     if (a.bytes != unknownLength) j.raw(",\"bytes\":").num(a.bytes);

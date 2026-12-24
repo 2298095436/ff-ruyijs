@@ -258,11 +258,19 @@ struct Flow {
   }
 };
 
+struct CharRun {
+  Ref first = 0;
+  uint32_t count = 0;
+  Access range{};
+  Refs refs;
+};
+
 struct Walk {
   enum Flag : uint8_t { Seen = 1, Input = 2, Constant = 4 };
   std::vector<uint8_t> flags;
   Ref root = 0;
   bool fold = false;
+  std::unordered_map<Ref, CharRun> runs;
 };
 
 class Graph : public All {
@@ -352,6 +360,7 @@ class Graph : public All {
   bool summarize(const Event&, Flow&, Boundary&);
   bool array(const Event&, Flow&, Boundary&);
   bool binary(const Event&, Flow&, Boundary&);
+  bool charRun(Walk&, Ref) const;
   void schedule(const Event&, Flow&);
   void summarized(Boundary&, string_view, Edges, Unknown = Unknown::None);
   void enter(const Event&, Flow&);

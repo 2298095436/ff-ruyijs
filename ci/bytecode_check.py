@@ -455,6 +455,33 @@ class BytecodeTests(unittest.TestCase):
             self.assertEqual(r["memory"]["buffer"], writes[1]["memory"]["buffer"])
             self.assertNotIn("unknown", r)
 
+    def test_char_code_concat(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                function run() {
+                    let a=new Uint8Array(64), s='';
+                    a.fill(65);
+                    for(let i=0; i<a.length; i++) s+=String.fromCharCode(a[i]);
+                    return s;
+                }
+                run()
+            """, filename=ROOT), "A"*64)
+        g = Analysis(Trace(self.path))
+        raw = list(g.slice())
+        folded = list(g.slice(fold=True))
+        run, = [r for r in folded if r["op"] == "CharCodeConcat"]
+        self.assertEqual((run["count"], run["memory"]["offset"], run["memory"]["bytes"]), (64, 0, 64))
+        self.assertLess(len(folded), len(raw)//4)
+        for op in ("GetElem", "Native", "Add", "GetLocal"):
+            ids = [r["id"] for r in raw if r["op"] == op]
+            stop = ids[len(ids)//2]
+            rows = list(g.slice(stop_at=[stop], fold=True))
+            visible = {r["id"]:r["op"] for r in rows}
+            self.assertEqual(visible[stop], "Input")
+            self.assertTrue(all(i in visible for r in rows for i in r["inputs"]))
+            self.assertEqual(set(visible), g.backwards(stop_at=[stop], fold=True))
+        self.assertEqual(list(g.slice()), raw)
+
     def test_determinism(self):
         def run(seed, name):
             path = self.directory / name
