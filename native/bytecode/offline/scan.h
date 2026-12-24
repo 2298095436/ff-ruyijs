@@ -45,7 +45,7 @@ class [[nodiscard]] Pass {
 struct All {
   static constexpr bool prefetch = true;
   void start(Trace&, Stream&) {}
-  void block(Trace&, Stream&, uint64_t) {}
+  void block(Trace&, Stream&, uint64_t, Bytes) {}
   void record(const Event&) {}
   void end(Trace&) {}
   bool pause() const { return false; }
@@ -83,7 +83,7 @@ Pass scan(File& file, Trace& t, Visitor& out, bool allowPartial = false) {
         throw Incomplete("stream " + std::to_string(s.id) + " discontinuity");
       file.read(buffer.data(), b.bytes, "incomplete block");
       t.position = file.pos();
-      out.block(t, s, offset);
+      out.block(t, s, offset, {buffer.data(), b.bytes});
       ++s.sequence;
       Cursor block({buffer.data(), b.bytes});
       while (block.left()) {

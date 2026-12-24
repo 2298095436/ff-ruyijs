@@ -1,23 +1,34 @@
 #pragma once
 
-#include "graph.h"
+#include "native.h"
 
 namespace ruyijs::bytecode::offline {
 
 inline void Graph::enter(const Event& e, Flow& flow) {
   auto& child = flow.frames.emplace_back();
-  if (!(e.record.flags & 4) || !e.frame->caller || flow.frames.size() < 2) return;
+  if (!(e.record.flags & 1) || (e.record.flags & 2)) return;
+  auto argc = child.argc = load<uint32_t>(e.record.bytes.data() + 20);
+  if (!e.frame->caller || flow.frames.size() < 2) return;
   auto& caller = flow.frames[flow.frames.size() - 2];
-  if (!caller.last || !caller.called.empty() || !caller.natives.empty()) return;
+  if (!caller.natives.empty()) {
+    auto& call = caller.natives.back();
+    child.gap = Unknown::NativeGap;
+    if (forward(flow, call, argc, e.record.bytes.subspan(24), child.receiver, child.args))
+      child.forwarded = child.direct = true;
+    return;
+  }
+  if (!(e.record.flags & 4) || !caller.called.empty()) return;
+  if (!caller.last) {
+    if (caller.checkpoint) child.gap = Unknown::WindowInput;
+    return;
+  }
   auto& node = nodes_[caller.last];
   if (node.unknown != Unknown::None && caller.partialCall.empty()) return;
   auto& s = *e.stream;
   const auto& code = s.script(node.script).code;
   auto& op = s.dict[code[node.pc]].name;
-  if (!oneOf(op, {"Call", "CallContent", "CallIgnoresRv", "CallIter", "CallContentIter",
-                  "New", "NewContent", "SuperCall"})) return;
+  if (!callOp(op)) return;
   auto inputs = caller.partialCall.empty() ? deps(node) : Edges(caller.partialCall);
-  auto argc = load<uint32_t>(e.record.bytes.data() + 20);
   if (inputs.size() < 2 || inputs.size() - 2 < argc) return;
   child.receiver = inputs[1];
   child.direct = true;
@@ -36,8 +47,10 @@ inline void Graph::leave(const Event& e, Flow& flow) {
       auto& caller = flow.frames[flow.frames.size() - 2];
       if (caller.last) {
         // Direct callees already connect their used arguments to producers.
-        if (f.direct && caller.called.empty() && oneOf(op, {"Return", "RetRval"}))
-          nodes_[caller.last].count = 0;
+        if (f.direct && caller.called.empty() && oneOf(op, {"Return", "RetRval"})) {
+          if (f.forwarded) caller.natives.back().forwarded = true;
+          else nodes_[caller.last].count = 0;
+        }
         caller.observeReturn(f.last);
       }
     }
@@ -64,7 +77,7 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         fields = {};
         size_t off = op == "Rest" ? formals - 1 : 0;
         for (size_t i = off; i < f.args.size(); ++i)
-          if (f.args[i]) fields.put(numericKey(i - off), f.args[i]);
+          if (available(f.args[i])) fields.put(numericKey(i - off), f.args[i]);
         if (op == "Arguments" && (info.entry->flags & 2)) f.mapped = &fields;
       }
     }
@@ -87,7 +100,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   finishCalls(f);
   auto& stack = f.stack;
   require(e.depth <= (1u << 20), "excessive operand stack depth");
-  stack.resize(e.depth, 0);
+  stack.resize(e.depth, f.checkpoint && !f.last ? outside : 0);
   auto& inputs = scratch_;
   inputs.assign(stack.end() - e.uses, stack.end());
   stack.resize(e.depth - e.uses);
@@ -98,9 +111,10 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
   std::memcpy(&num, script.code.data() + pc + 1, std::min(4, e.opcode->length - 1));
   auto atom = script.atom(pc);
   auto unknown = Unknown::None;
-  const auto missing = trace_.window ? Unknown::WindowInput : Unknown::Stack;
+  if (std::find(inputs.begin(), inputs.end(), outside) != inputs.end())
+    unknown = Unknown::WindowInput;
   if ((e.record.flags & 1) || std::find(inputs.begin(), inputs.end(), 0) != inputs.end())
-    unknown = missing;
+    unknown = Unknown::Stack;
   constexpr uint64_t argBit = 1ULL << 32;
   auto& mutation = f.mutation;
   mutation.kind = Mutation::None;
@@ -117,13 +131,17 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         else if (arg && num < f.args.size()) producer = f.args[num];
       }
     }
-    if (producer) inputs.assign(1, producer);
-    else unknown = trace_.window ? Unknown::WindowInput : Unknown::Frame;
+    if (available(producer)) inputs.assign(1, producer);
+    else if (producer == outside || (op == "GetLocal" && f.checkpoint))
+      unknown = Unknown::WindowInput;
+    else if (op == "GetArg" || op == "GetFrameArg")
+      unknown = (f.checkpoint || num < f.argc) ? f.gap : Unknown::Frame;
+    else unknown = Unknown::Frame;
   } else if (op == "Arguments" || op == "Rest") {
     if (!(trace_.header.options & ObjectIds)) {
       inputs = f.args;
       unknown = Unknown::Container;
-    } else if (!f.direct) unknown = Unknown::Indirect;
+    } else if (!f.direct) unknown = f.gap;
   } else if (oneOf(op, {"SpreadCall", "SpreadEval", "StrictSpreadEval", "SpreadNew",
                         "SpreadSuperCall"})) {
     if (e.uses > 2) {
@@ -136,12 +154,13 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     }
     unknown = Unknown::Spread;
   } else if (op == "FunctionThis") {
-    if (f.receiver) inputs.assign(1, f.receiver);
-    else unknown = Unknown::Receiver;
+    if (available(f.receiver)) inputs.assign(1, f.receiver);
+    else unknown = f.receiver == outside ? Unknown::WindowInput : f.gap;
   } else if (op == "GetActualArg") {
     auto arg = tagged(e.inputs, Tag::Int32) ? load<uint32_t>(e.inputs.data() + 1) : UINT32_MAX;
-    if (arg < f.args.size() && f.args[arg]) inputs.push_back(f.args[arg]);
-    else unknown = Unknown::Argument;
+    if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
+    else if (arg < f.args.size() && f.args[arg] == outside) unknown = Unknown::WindowInput;
+    else unknown = (f.checkpoint || arg < f.argc) ? f.gap : Unknown::Argument;
   } else if (op == "GetGName" || op == "GetName") {
     if (completeString(atom)) {
       auto it = flow.globals.find(stringKey(atom));
@@ -149,11 +168,12 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     }
     unknown = Unknown::Name;
   } else if (op == "DupAt") {
-    if (num < stack.size() && stack[stack.size() - 1 - num])
+    if (num < stack.size() && available(stack[stack.size() - 1 - num]))
       inputs.assign(1, stack[stack.size() - 1 - num]);
     else {
       inputs.clear();
-      unknown = missing;
+      unknown = num < stack.size() && stack[stack.size() - 1 - num] == outside
+                    ? Unknown::WindowInput : Unknown::Stack;
     }
   } else if (op == "GetAliasedVar") {
     auto it = flow.bindings.find({e.environment, e.environment ? e.slot : 0});
@@ -228,43 +248,19 @@ inline void Graph::record(const Event& e) {
     case Kind::Op: return op(e, flow, f);
     case Kind::Result: return commit(e, flow, f);
     case Kind::Leave: return leave(e, flow);
-    case Kind::Native: {
-      auto& call = f.natives.emplace_back();
-      // Copy before adding: the graph's edge vector can move on growth.
-      scratch_.clear();
-      if (f.last) {
-        auto inputs = deps(nodes_[f.last]);
-        scratch_.assign(inputs.begin(), inputs.end());
-      }
-      call.node = add(e, scratch_, Unknown::Native, true);
-      Cursor cur(e.inputs);
-      call.name = copyBytes(value(cur));
-      if (!e.record.flags) flow.observe(call.inputs, value(cur));
-      break;
-    }
+    case Kind::Native: return native(e, flow, f);
     case Kind::Arguments: {
       auto id = e.record.body().get<uint32_t>();
       if (!id || f.natives.empty() || e.stream->natives.empty() ||
           id != e.stream->natives.back().id) break;
-      Cursor cur(e.inputs);
-      while (cur.left()) flow.observe(f.natives.back().inputs, value(cur));
-      break;
-    }
-    case Kind::NativeEnd: {
-      require(!f.natives.empty(), "missing graph native");
       auto& call = f.natives.back();
-      auto ref = call.node;
-      if (ref) {
-        extend(ref, call.inputs.writes);
-        extend(ref, call.calls);
-        auto& node = nodes_[ref];
-        if (!e.record.flags) node.unknown = Unknown::NativeException;
-        save(node, e.record.flags ? e.inputs : Bytes{}, call.name);
-      }
-      f.natives.pop_back();
-      if (f.last && ref) f.observeReturn(ref);
+      if (!call.node) break;
+      call.actuals.insert(call.actuals.end(), e.inputs.begin(), e.inputs.end());
+      Cursor cur(e.inputs);
+      while (cur.left()) flow.observe(call.inputs, value(cur));
       break;
     }
+    case Kind::NativeEnd: return nativeEnd(e, flow, f);
     default: break;
   }
 }

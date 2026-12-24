@@ -12,18 +12,21 @@ namespace ruyijs::bytecode::offline {
 using Ref = uint32_t;
 using Refs = std::vector<Ref>;
 using Edges = std::span<const Ref>;
+// Reserved only in the interpreter's positional stack/argument maps.
+inline constexpr Ref outside = UINT32_MAX;
+inline bool available(Ref ref) { return ref && ref != outside; }
 
 enum class Unknown : uint8_t {
   None, Stack, Frame, Container, Indirect, Spread, Receiver, Argument, Name,
   Environment, Observed, Heap, Other, Native, NativeException, Exception,
-  WindowInput, WindowResult
+  WindowInput, WindowResult, NativeGap
 };
 inline constexpr const char* reasons[] = {
-    "", "stack input unavailable", "frame input", "argument container",
+    "", "stack input unavailable", "unmodeled_frame_input", "argument container",
     "indirect arguments", "spread arguments", "receiver", "dynamic argument",
     "dynamic name resolution", "environment input", "observed property write",
     "heap read", "heap or environment read", "native boundary", "native exception",
-    "exception", "window input", "window result unavailable"};
+    "exception", "window input", "window result unavailable", "native_gap"};
 
 struct Node {
   uint64_t index;
@@ -106,9 +109,22 @@ struct Observations {
 
 struct Boundary {
   Ref node = 0;
-  Data name;
-  Refs calls;
+  Data name, receiver, actuals;
+  uint32_t argc = 0;
+  Ref thisArg = 0;
+  Refs calls, args;
   Observations inputs;
+  bool constructing = false, forwarded = false, invoked = false, positional = false;
+
+  bool is(string_view label) const { return named(name, label); }
+  Bytes argument(size_t i) const {
+    Cursor cur(actuals);
+    while (cur.left()) {
+      auto v = value(cur);
+      if (!i--) return v;
+    }
+    return {};
+  }
 };
 
 struct Mutation {
@@ -119,7 +135,9 @@ struct Mutation {
 
 struct Activation {
   Ref last = 0, result = 0, receiver = 0;
-  bool direct = false;
+  bool direct = false, checkpoint = false, forwarded = false;
+  Unknown gap = Unknown::Frame;
+  uint32_t argc = 0;
   Refs args, stack, called, partialCall;
   std::unordered_map<uint64_t, Ref> slots;
   Fields* mapped = nullptr;
@@ -171,7 +189,7 @@ class Graph : public All {
     n.native = native;
     require(inputs.size() <= UINT32_MAX - edges_.size(), "too many graph edges");
     n.first = uint32_t(edges_.size());
-    for (Ref input : inputs) if (input) edges_.push_back(input);
+    for (Ref input : inputs) if (available(input)) edges_.push_back(input);
     n.count = uint32_t(edges_.size() - n.first);
     return ref;
   }
@@ -226,6 +244,8 @@ class Graph : public All {
   }
 
   void op(const Event&, Flow&, Activation&);
+  void native(const Event&, Flow&, Activation&);
+  void nativeEnd(const Event&, Flow&, Activation&);
   void enter(const Event&, Flow&);
   void leave(const Event&, Flow&);
   void commit(const Event&, Flow&, Activation&);
@@ -251,11 +271,16 @@ class Graph : public All {
   void start(Trace&, Stream& s) {
     auto& frames = flows_[s.id].frames;
     frames.resize(s.frames.size());
+    for (auto& f : frames) f.checkpoint = true;
     size_t i = 0;
     for (auto n : s.natives) {
       while (i < s.frames.size() && s.frames[i].id != n.frame) ++i;
       require(i < s.frames.size(), "missing frame in checkpoint");
       frames[i].natives.emplace_back();
+    }
+    for (size_t j = 1; j < frames.size(); ++j) {
+      if (!s.frames[j].caller) continue;
+      frames[j].gap = frames[j-1].natives.empty() ? Unknown::WindowInput : Unknown::NativeGap;
     }
   }
 

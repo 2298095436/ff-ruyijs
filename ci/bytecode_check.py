@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -345,6 +346,49 @@ class BytecodeTests(unittest.TestCase):
             graph = Analysis(Trace(path))
             args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
+    def test_indirect_call_slots(self):
+        cases = (
+            ("function f(x,y){return y} f.call(42,42,42)", [2]),
+            ("function f(x,y){return y} f.apply(42,[42,42])", [2]),
+            ("function f(x){'use strict';return this} f.apply(42,[42,42])", [0]),
+            ("function f(x){'use strict';return this} f.call(42,42,42)", [0]),
+            ("function f(x,y){return x} function g(a,b){return f.apply(42,arguments)} g(42,42)", [0]),
+            ("function f(x,y){return y} function g(a,b){a=b;return f.apply(42,arguments)} g(42,42)", [1]),
+            ("function f(x,y){return x} const a=[42,42];a[0]=42;f.apply(null,a)", [2]),
+            ("function f(){return arguments[1]} f.apply(42,[42,42])", [2]),
+            ("function f(...args){return args[1]} f.call(42,42,42)", [2]),
+            ("function f(){return arguments[134]} f.call(null," + "42,"*134 + "42)", [134]),
+        )
+        for i, (code, used) in enumerate(cases):
+            path = self.directory / f"indirect-{i}"
+            with self.subTest(code=code), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval(code, filename=ROOT), 42)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values == (42,)]
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in used], code)
+
+    def test_frame_gap_reasons(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                function missing(a,b){return b}
+                function actual(a){return a}
+                function replacer(k,v){return v}
+                missing(42); JSON.stringify({a:1},replacer); actual.call(null,42)
+            """, filename=ROOT)
+        index = Index(self.path)
+        index.build()
+        for trace in (Trace(self.path), index.trace(first=1)):
+            g = Analysis(trace)
+            args = [n for n in g.nodes.values() if n.op in ("GetArg", "GetFrameArg")]
+            self.assertEqual(args[0].opaque, "unmodeled_frame_input")
+            self.assertIn("native_gap", [n.opaque for n in args])
+            self.assertFalse(args[-1].opaque)
+            self.assertNotIn("window input", [n.opaque for n in args])
+        last = [n.index for n in g.nodes.values() if n.op == "Int8"][-1]
+        cut = Analysis(index.trace(first=last+1))
+        arg, = [n for n in cut.nodes.values() if n.op == "GetArg"]
+        self.assertEqual(arg.opaque, "window input")
 
     def test_determinism(self):
         def run(seed, name):
@@ -801,9 +845,21 @@ assert threading.enumerate() == before
                 index.windows()
         index.index.write_bytes(old_index)
         self.assertTrue(index.windows())
+        copy = self.directory / "copy.rbc"
+        shutil.copyfile(self.path, copy)
+        archived = Index(copy)
+        shutil.copyfile(index.index, archived.index)
+        os.utime(copy, (900, 900))
+        self.assertEqual(archived.windows(), index.windows())
+        self.assertEqual(list(archived.trace(function="f")), list(Trace(path)))
         os.utime(self.path, (1000, 1000))
+        self.assertEqual(index.trace().summary(), archived.trace().summary())
+        changed = bytearray(copy.read_bytes())
+        changed[changed.index(ROOT.encode()) + 3] ^= 1
+        copy.write_bytes(changed)
+        os.utime(copy, (900, 900))
         with self.assertRaisesRegex(FormatError, "stale index"):
-            index.trace().summary()
+            archived.trace().summary()
         self.assertFalse(list(self.directory.glob("*.tmp-*")))
 
     def test_window_cli(self):

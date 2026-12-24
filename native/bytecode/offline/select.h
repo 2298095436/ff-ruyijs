@@ -190,7 +190,7 @@ Pass Index::read(File& file, Trace& t, Window w, Visitor& out) {
     }
     if (out.pause()) co_await std::suspend_always{};
   }
-  require(file.id() == h_.input, "recording changed during query");
+  require(file.id() == opened_, "recording changed during query");
   require(t.events, "no events in window");
   require(!w.startOp || t.counts[unsigned(Kind::Op)] == w.count,
           "instruction range outside recording");

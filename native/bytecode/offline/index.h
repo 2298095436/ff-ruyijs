@@ -5,7 +5,7 @@
 
 namespace ruyijs::bytecode::offline {
 
-// Sidecar v1. The fixed-width call table is appended in return order. Only
+// Sidecar v2. The fixed-width call table is appended in return order. Only
 // the sparse restart stacks, block directory and definitions stay in memory.
 struct Call {
   uint64_t first, last, before, ops;
@@ -17,7 +17,7 @@ struct BlockRow {
 };
 struct IndexHeader {
   char magic[8] = {'R','U','Y','I','D','X','\r','\n'};
-  uint32_t version = 1, stride = 64;
+  uint32_t version = 2, stride = 64;
   FileHeader header{};
   FileId input{};
   uint64_t calls = 0, blocks = 0, states = 0, defs = 0, events = 0;
@@ -116,13 +116,14 @@ class IndexWriter : public All {
   Data states_, defs_;
   IndexHeader h_{};
   Hotspots hot_;
+  uint64_t contents_ = 0;
  public:
   IndexWriter(File& file, const string& path) : output_(path) {
     h_.input = file.id();
     output_.file.put(h_);
   }
 
-  void block(Trace& t, Stream& s, uint64_t offset) {
+  void block(Trace& t, Stream& s, uint64_t offset, Bytes bytes) {
     uint64_t state = UINT64_MAX;
     if (s.sequence % h_.stride == 0) {
       state = states_.size();
@@ -130,6 +131,7 @@ class IndexWriter : public All {
     }
     auto size = uint32_t(t.position - offset - sizeof(Block));
     rows_.push_back({offset, t.events, s.ops, state, {size, s.id, s.pid, s.sequence}});
+    contents_ = checksum(contents_, bytes);
   }
 
   void record(const Event& e) {
@@ -170,6 +172,7 @@ class IndexWriter : public All {
     }
     auto branches = hot_.encode();
     metrics.insert(metrics.end(), branches.begin(), branches.end());
+    append(metrics, contents_);
     h_.metrics = metrics.size();
     h_.tableSum = checksum(tableSum(h_, rows, states_, defs_), metrics);
     auto& file = output_.file;
@@ -209,21 +212,42 @@ inline Data readData(File& f, uint64_t n) {
 class Index {
   File file_;
   IndexHeader h_;
+  FileId opened_;
   Data states_, metrics_;
   std::vector<BlockRow> rows_;
+
+  void verifyCopy(File& input, uint64_t expected) const {
+    // v1 has no payload checksum. Its remaining portable identity is the
+    // length, mtime, recording header, complete block directory and footer.
+    if (h_.version == 1)
+      require(opened_.mtime == h_.input.mtime, "stale index: v1 input mtime changed");
+    input.seek(sizeof(FileHeader));
+    uint64_t contents = 0;
+    std::array<uint8_t, kBlockBytes> buffer;
+    for (auto& r : rows_) {
+      auto b = input.get<Block>();
+      require(!std::memcmp(&b, &r.block, sizeof(b)), "stale index: block changed");
+      input.read(buffer.data(), b.bytes);
+      if (h_.version == 2) contents = checksum(contents, {buffer.data(), b.bytes});
+    }
+    auto b = input.get<Block>();
+    require(!b.bytes && !b.stream && !b.pid && b.sequence == h_.blocks &&
+            contents == expected, "stale index: input changed");
+    require(input.id() == opened_, "recording changed during index verification");
+  }
 
  public:
   Data defs;
 
   Index(File& input, Trace& t, const string& path)
-      : file_(path), h_(file_.get<IndexHeader>("missing index header")) {
+      : file_(path), h_(file_.get<IndexHeader>("missing index header")), opened_(input.id()) {
     IndexHeader expected{};
-    require(!std::memcmp(h_.magic, expected.magic, 8) && h_.version == expected.version &&
+    require(!std::memcmp(h_.magic, expected.magic, 8) && (h_.version == 1 || h_.version == 2) &&
             h_.stride == expected.stride, "unsupported index format");
-    require(h_.input == input.id(), "stale index: input changed");
+    require(h_.input.bytes == opened_.bytes, "stale index: input size changed");
     auto header = input.get<FileHeader>("missing header");
     validate(header);
-    require(!std::memcmp(&header, &h_.header, sizeof(header)), "index header mismatch");
+    require(!std::memcmp(&header, &h_.header, sizeof(header)), "stale index: header mismatch");
     t.header = header;
     auto n = file_.id().bytes - sizeof(h_);
     require(h_.calls <= n / sizeof(Call) && h_.blocks <= n / sizeof(BlockRow) &&
@@ -241,6 +265,12 @@ class Index {
     metrics_ = readData(file_, h_.metrics);
     require(h_.tableSum == checksum(tableSum(h_, rowsOf(rows_), states_, defs), metrics_),
             "corrupt index directory");
+    uint64_t contents = 0;
+    if (h_.version == 2) {
+      require(metrics_.size() >= sizeof(t.counts) + 8, "short index metrics");
+      contents = load<uint64_t>(metrics_.data() + metrics_.size() - 8);
+      metrics_.resize(metrics_.size() - 8);
+    }
     loadDefinitions(t, defs);
     uint64_t offset = sizeof(FileHeader), prev = 0;
     for (const auto& r : rows_) {
@@ -256,6 +286,7 @@ class Index {
       prev = r.events;
     }
     require(offset + sizeof(Block) == h_.input.bytes, "invalid indexed file length");
+    if (opened_ != h_.input) verifyCopy(input, contents);
   }
 
   void metrics(Trace& t, Hotspots* hot = nullptr) const {

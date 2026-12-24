@@ -62,6 +62,17 @@ inline uint64_t identity(Bytes v) {
 inline bool completeString(Bytes v) {
   return tagged(v, Tag::String) && load<uint32_t>(v.data() + 1) == v[5];
 }
+inline string_view className(Bytes v) {
+  if (!tagged(v, Tag::ObjectId) && !tagged(v, Tag::Object)) return {};
+  auto p = v.data() + (tagged(v, Tag::ObjectId) ? 9 : 1);
+  return {reinterpret_cast<const char*>(p + 1), *p};
+}
+inline bool named(Bytes v, string_view label) {
+  if (!completeString(v) || v[5] != label.size()) return false;
+  for (size_t i = 0; i < label.size(); ++i)
+    if (load<uint16_t>(v.data() + 6 + 2 * i) != uint8_t(label[i])) return false;
+  return true;
+}
 inline bool number(Bytes v, double& d) {
   if (tagged(v, Tag::Int32)) d = load<int32_t>(v.data() + 1);
   else if (tagged(v, Tag::Double)) d = load<double>(v.data() + 1);
