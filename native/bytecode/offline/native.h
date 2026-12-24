@@ -86,6 +86,12 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
 
 inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   if (array(e, flow, call)) return true;
+  if (auto id = identity(call.receiver); id && className(call.receiver) == "Array" &&
+      (arrayMethod(call) || call.is("reverse") || call.is("sort") || call.is("splice") ||
+       call.is("fill") || call.is("copyWithin"))) {
+    if (!call.is("join")) flow.properties[id] = {};
+    return false;
+  }
   if (call.calls.empty() && binary(e, flow, call)) return true;
   if (!call.positional || !call.calls.empty()) return false;
   if ((call.is("Array") || call.is("std_Array")) && identity(e.inputs) &&
@@ -151,11 +157,26 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
     if (argc) args.assign(outer.args.begin() + 1, outer.args.end());
   } else if (argc) {
     auto array = outer.argument(1);
-    if (!oneOf(className(array), {"Array", "Arguments"}) || argc > (1u << 20)) return false;
-    auto it = flow.properties.find(identity(array));
-    if (it == flow.properties.end()) return false;
-    args.resize(argc);
-    for (uint32_t i = 0; i < argc; ++i) args[i] = it->second.get(numericKey(i));
+    auto id = identity(array);
+    if (argc > (1u << 20)) return false;
+    if (auto view = flow.memory.find(id); view && elementWidth(className(array))) {
+      if (view->length() != unknownLength && view->length() != argc) return false;
+      auto& storage = flow.memory.stores[view->store];
+      Refs writers;
+      args.resize(argc);
+      for (uint32_t i = 0; i < argc; ++i) {
+        writers.clear();
+        auto start = view->offset + uint64_t(i) * view->width;
+        if (storage.read(start, view->width, writers) && writers.size() == 1)
+          args[i] = writers[0];
+      }
+    } else {
+      if (!oneOf(className(array), {"Array", "Arguments"})) return false;
+      auto it = flow.properties.find(id);
+      if (it == flow.properties.end()) return false;
+      args.resize(argc);
+      for (uint32_t i = 0; i < argc; ++i) args[i] = it->second.get(numericKey(i));
+    }
   }
   if (!outer.args.empty()) thisArg = outer.args.front();
   return true;
@@ -170,7 +191,13 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
   call.argc = load<uint32_t>(e.record.bytes.data() + 12);
   if (!call.constructing && !arrayMethod(call)) flow.observe(call.inputs, call.receiver);
   scratch_.clear();
-  if (!f.natives.empty() && !call.constructing &&
+  if (!f.natives.empty() && f.natives.back().is("apply") && call.is("length") &&
+      elementWidth(className(call.receiver)) && identity(call.receiver) &&
+      identity(call.receiver) == identity(f.natives.back().argument(1))) {
+    call.applyLength = true;
+    auto& args = f.natives.back().args;
+    if (args.size() >= 2) scratch_.push_back(args[1]);
+  } else if (!f.natives.empty() && !call.constructing &&
       forward(flow, f.natives.back(), call.argc, call.receiver, call.thisArg, call.args)) {
     call.positional = true;
     f.natives.back().forwarded = true;
@@ -209,14 +236,22 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
         nodes_[f.last].unknown = Unknown::None;
       }
     } else {
+      auto type = className(call.receiver);
+      if (flow.memory.find(identity(call.receiver)) &&
+          ((elementWidth(type) && (call.is("reverse") || call.is("sort") || call.is("fill") ||
+                                   call.is("set") || call.is("copyWithin"))) ||
+           (type == "DataView" && dataWidth(call, true)))) {
+        possibleWrite(flow, call, accesses_[ref]);
+      }
       extend(ref, call.inputs.writes);
       if (!e.record.flags) node.unknown = Unknown::NativeException;
     }
     extend(ref, call.calls);
     save(node, e.record.flags ? e.inputs : Bytes{}, call.name);
   }
+  bool include = !call.applyLength;
   f.natives.pop_back();
-  if (f.last && ref) f.observeReturn(ref);
+  if (ref && include && (f.last || !f.natives.empty())) f.observeReturn(ref);
 }
 
 }  // namespace ruyijs::bytecode::offline

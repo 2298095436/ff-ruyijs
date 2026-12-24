@@ -104,11 +104,13 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
       case Mutation::Write: {
-        if (auto v = flow.memory.find(field.object)) {
+        if (auto v = flow.memory.find(field.object); mutation.indexedView && v) {
           auto i = indexKey(field.key);
-          if (i < v->length() && v->covers(i * v->width, v->width)) {
-            flow.memory.stores[v->store].write(v->offset + i * v->width, v->width, f.last);
-            access(f.last, "write", field.object, *v, i * v->width, v->width);
+          if (i != unknownLength) {
+            if (i < v->length() && v->covers(i * v->width, v->width)) {
+              flow.memory.stores[v->store].write(v->offset + i * v->width, v->width, f.last);
+              access(f.last, "write", field.object, *v, i * v->width, v->width);
+            }
             break;
           }
         }
@@ -250,7 +252,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     f.slots[num | (op == "SetArg" ? argBit : 0)] = f.last;
     if (op == "SetArg" && f.mapped) {
       auto key = numericKey(num);
-      if (f.mapped->get(key)) f.mapped->put(key, f.last);
+      if (f.mapped->get(key)) f.mapped->put(key, f.last, identity(e.inputs));
     }
   } else if (completeString(atom) && oneOf(op, {"SetGName", "StrictSetGName", "SetName",
                                                 "StrictSetName", "InitGLexical"})) {
@@ -271,6 +273,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         while (cur.left()) last = value(cur);
         mutation.child = identity(last);
         mutation.length = natural(last);
+        mutation.indexedView = elementWidth(className(e.inputs)) != 0;
       }
       if (op.starts_with("Init") && !inputs.empty()) {
         // Initializers keep the receiver, not the latest property writer.

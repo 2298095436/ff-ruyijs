@@ -369,6 +369,7 @@ class BytecodeTests(unittest.TestCase):
             ("function f(x,y){return x} const a=[42,42];a[0]=42;f.apply(null,a)", [2]),
             ("function f(){return arguments[1]} f.apply(42,[42,42])", [2]),
             ("function f(...args){return args[1]} f.call(42,42,42)", [2]),
+            ("function f(a,b){return b} let v=new Uint8Array(2);v[0]=42;v[1]=42;f.apply(null,v)", [1]),
             ("function f(){return arguments[134]} f.call(null," + "42,"*134 + "42)", [134]),
         )
         for i, (code, used) in enumerate(cases):
@@ -418,6 +419,10 @@ class BytecodeTests(unittest.TestCase):
             ("x[1]=a; new DataView(buf).setUint16(3,b); return x[1]", [1]),
             ("x[1]=a; x[2]=b; return new DataView(buf,2).getUint16(1)", [0, 1]),
             ("let z=new Uint8Array(8);z[0]=b;x[0]=a;return new Uint8Array(z.buffer)[0]", [1]),
+            ("x[0]=a;buf[2]=b;return x[0]", [0]),
+            ("x[0]=a;new DataView(buf)[2]=b;return x[0]", [0]),
+            ("x[0]=a;x[1]=b;x.copyWithin(0,1,2);return x[0]", [1]),
+            ("x[0]=a;x[7]=b;x.reverse();return x[0]", [0, 1]),
         )
         for i, (body, sources) in enumerate(cases):
             path = self.directory / f"alias-{i}"
@@ -481,6 +486,26 @@ class BytecodeTests(unittest.TestCase):
             self.assertTrue(all(i in visible for r in rows for i in r["inputs"]))
             self.assertEqual(set(visible), g.backwards(stop_at=[stop], fold=True))
         self.assertEqual(list(g.slice()), raw)
+
+    def test_promise_buffer_provenance(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                crypto.subtle.digest('SHA-256',new Uint8Array([43])).then(function consume(buffer) {
+                    globalThis.n = new Uint8Array(buffer)[0];
+                }); 1
+            """, filename=ROOT)
+        g = Analysis(Trace(self.path))
+        writer, = [r for r in g.nodes.values() if r.op == "Native" and r.operand == "digest"]
+        read, = [r for r in g.nodes.values() if r.op == "GetElem"]
+        self.assertIn(writer.index, read.deps)
+        ir = {r["id"]:r for r in g.slice(read.index)}
+        self.assertEqual(ir[writer.index]["memory"]["kind"], "async_result")
+        self.assertEqual(ir[writer.index]["memory"]["object"], ir[read.index]["memory"]["buffer"])
+        index = Index(self.path)
+        index.build()
+        window = Analysis(index.trace(function="consume"))
+        self.assertEqual(window.nodes[read.index].opaque, "native_gap")
+        self.assertNotIn(writer.index, window.backwards(read.index))
 
     def test_determinism(self):
         def run(seed, name):

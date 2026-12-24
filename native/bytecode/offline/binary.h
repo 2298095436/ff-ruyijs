@@ -92,6 +92,18 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     access(ref, "native_write", id, v, 0, v.bytes);
     return finish("TextEncoder.encode", !call.argc || tagged(first, Tag::String));
   }
+  if (owner == "TextEncoder" && call.is("encodeInto")) {
+    auto dest = identity(call.argument(1));
+    auto v = memory.find(dest);
+    if (!v) return false;
+    // The v1 result records a dictionary identity, not its written count.
+    // Retain old producers as possible sources for the untouched tail.
+    auto count = v->bytes == unknownLength ? maxBytes - v->offset : v->bytes;
+    read(*v, 0, count);
+    memory.stores[v->store].write(v->offset, count, ref);
+    access(ref, "possible_write", dest, *v, 0, v->bytes);
+    return finish("TextEncoder.encodeInto", false);
+  }
   if (id && type == "ArrayBuffer" && call.constructing && call.is("ArrayBuffer")) {
     auto& v = memory.buffer(id);
     v.bytes = optionalIndex(first, 0);
@@ -167,7 +179,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto& copy = memory.create(id, bytes, view->width, ref);
     if (type == "ArrayBuffer") memory.stores[id].buffer = id;
     access(ref, "native_write", id, copy, 0, bytes);
-    return finish("ArrayBuffer.slice", known);
+    return finish(type == "ArrayBuffer" ? "ArrayBuffer.slice" : "TypedArray.slice", known);
   }
   if (view && owner == "DataView") {
     unsigned n = dataWidth(call, true);
@@ -200,6 +212,17 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     write(*view, at * view->width, length * view->width);
     return finish("TypedArray.set", known);
   }
+  if (view && elementWidth(owner) && call.is("copyWithin") && view->bytes != unknownLength) {
+    auto n = view->length();
+    auto dest = relativeIndex(first, n, 0);
+    auto start = relativeIndex(call.argument(1), n, 0);
+    auto end = relativeIndex(call.argument(2), n, n);
+    if (dest > n || start > n || end > n) return false;
+    auto bytes = std::min(n - dest, std::max(start, end) - start) * view->width;
+    bool known = read(*view, start * view->width, bytes);
+    write(*view, dest * view->width, bytes);
+    return finish("TypedArray.copyWithin", known);
+  }
   if (view && id == receiver && elementWidth(owner) && call.is("fill")) {
     auto n = view->length();
     auto start = relativeIndex(call.argument(1), n, 0);
@@ -215,6 +238,16 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     return finish("Crypto.getRandomValues", false);
   }
   return false;
+}
+
+inline void possibleWrite(Flow& flow, Boundary& call, Access& a) {
+  auto id = identity(call.receiver);
+  auto& v = flow.memory.views.at(id);
+  auto& store = flow.memory.stores[v.store];
+  auto size = v.bytes == unknownLength ? maxBytes - v.offset : v.bytes;
+  store.read(v.offset, size, call.inputs.writes);
+  store.write(v.offset, size, call.node);
+  a = {"possible_write", id, v.store, v.offset, v.bytes};
 }
 
 }  // namespace ruyijs::bytecode::offline

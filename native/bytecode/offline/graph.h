@@ -18,13 +18,13 @@ inline constexpr Ref outside = UINT32_MAX;
 inline bool available(Ref ref) { return ref && ref != outside; }
 
 enum class Unknown : uint8_t {
-  None, Stack, Frame, Container, Indirect, Spread, Receiver, Argument, Name,
+  None, Stack, Frame, Container, Spread, Argument, Name,
   Environment, Observed, Heap, Other, Native, NativeException, Exception,
   WindowInput, WindowResult, NativeGap
 };
 inline constexpr const char* reasons[] = {
     "", "stack input unavailable", "unmodeled_frame_input", "argument container",
-    "indirect arguments", "spread arguments", "receiver", "dynamic argument",
+    "spread arguments", "dynamic argument",
     "dynamic name resolution", "environment input", "observed property write",
     "heap read", "heap or environment read", "native boundary", "native exception",
     "exception", "window input", "window result unavailable", "native_gap"};
@@ -175,6 +175,7 @@ struct Boundary {
   Refs calls, args;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
+  bool applyLength = false;
 
   bool is(string_view label) const { return named(name, label); }
   Bytes argument(size_t i) const {
@@ -192,6 +193,7 @@ struct Mutation {
   Field field;
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
+  bool indexedView = false;
 };
 
 struct Activation {
