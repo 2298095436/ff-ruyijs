@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fold.h"
+#include "memory.h"
 #include "scan.h"
 
 #include <deque>
@@ -51,7 +52,6 @@ inline string numericKey(int64_t n) {
   return key;
 }
 
-inline constexpr uint64_t unknownLength = UINT64_MAX;
 inline uint64_t indexKey(const string& key) {
   if (key.empty() || key.size() > 20 || (key.size() > 2 && key.front() == '0'))
     return unknownLength;
@@ -199,6 +199,7 @@ struct Activation {
   bool direct = false, checkpoint = false, forwarded = false;
   Unknown gap = Unknown::Frame;
   uint32_t argc = 0;
+  Ref asyncWriter = 0;
   Refs args, stack, called, partialCall;
   std::unordered_map<uint64_t, Ref> slots;
   Fields* mapped = nullptr;
@@ -213,6 +214,9 @@ struct Activation {
 
 struct Flow {
   std::deque<Activation> frames;
+  Memory memory;
+  std::unordered_map<uint64_t, Ref> promises;
+  std::unordered_map<uint32_t, Ref> scheduled;
   std::unordered_map<string, Ref> globals;
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
@@ -269,6 +273,13 @@ class Graph : public All {
   Refs edges_, scratch_, returns_;
   Data outputs_;
   std::unordered_map<Ref, string_view> summaries_;
+  std::unordered_map<Ref, Access> accesses_;
+  std::map<std::pair<uint32_t, uint64_t>, uint64_t> buffers_;
+
+  void access(Ref ref, string_view kind, uint64_t object, const View& view,
+              uint64_t start, uint64_t count) {
+    accesses_[ref] = {kind, object, view.store, view.offset + start, count};
+  }
 
   Ref add(const Event& e, Edges inputs, Unknown unknown, bool native = false) {
     if (nodes_.size() > maxNodes_)
@@ -340,6 +351,8 @@ class Graph : public All {
   void nativeEnd(const Event&, Flow&, Activation&);
   bool summarize(const Event&, Flow&, Boundary&);
   bool array(const Event&, Flow&, Boundary&);
+  bool binary(const Event&, Flow&, Boundary&);
+  void schedule(const Event&, Flow&);
   void summarized(Boundary&, string_view, Edges, Unknown = Unknown::None);
   void enter(const Event&, Flow&);
   void leave(const Event&, Flow&);

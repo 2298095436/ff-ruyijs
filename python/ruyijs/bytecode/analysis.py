@@ -31,6 +31,7 @@ class Instruction:
     opaque: str = ""
     constant: bool = False
     summary: str = ""
+    memory: dict | None = None
 
     def ir(self):
         row = {"id": self.index, "stream": self.stream, "frame": self.frame, "script": self.script,
@@ -43,6 +44,8 @@ class Instruction:
             row["unknown"] = self.opaque
         if self.summary:
             row["summary"] = self.summary
+        if self.memory is not None:
+            row["memory"] = self.memory
         return row
 
 
@@ -55,7 +58,7 @@ def _ir(row):
 def _instruction(row):
     return Instruction(row["id"], row["stream"], row["frame"], row["script"], row["pc"],
                        row["op"], tuple(row["inputs"]), row.get("operand"), tuple(row["outputs"]),
-                       row.get("unknown", ""), "constant" in row, row.get("summary", ""))
+                       row.get("unknown", ""), "constant" in row, row.get("summary", ""), row.get("memory"))
 
 
 class _Nodes(Mapping):

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "graph.h"
+#include "binary.h"
 
 namespace ruyijs::bytecode::offline {
 
@@ -86,6 +86,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
 
 inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   if (array(e, flow, call)) return true;
+  if (call.calls.empty() && binary(e, flow, call)) return true;
   if (!call.positional || !call.calls.empty()) return false;
   if ((call.is("Array") || call.is("std_Array")) && identity(e.inputs) &&
       className(e.inputs) == "Array") {

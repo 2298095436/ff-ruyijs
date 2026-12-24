@@ -95,6 +95,15 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
   if (constant) j.raw(",\"constant\":").js(output);
   if (auto it = summaries_.find(ref); it != summaries_.end())
     j.raw(",\"summary\":").str(it->second);
+  if (auto it = accesses_.find(ref); it != accesses_.end()) {
+    auto& a = it->second;
+    j.raw(",\"memory\":{\"kind\":").str(a.kind).raw(",\"object\":").num(a.object)
+        .raw(",\"offset\":").num(a.offset);
+    if (a.bytes != unknownLength) j.raw(",\"bytes\":").num(a.bytes);
+    if (auto b = buffers_.find({n.stream, a.store}); b != buffers_.end())
+      j.raw(",\"buffer\":").num(b->second);
+    j.raw("}");
+  }
   if (n.unknown != Unknown::None) j.raw(",\"unknown\":").str(reasons[unsigned(n.unknown)]);
   j.raw("}");
   return std::move(j.data);

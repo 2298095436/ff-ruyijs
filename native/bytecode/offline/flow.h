@@ -8,6 +8,16 @@ inline void Graph::enter(const Event& e, Flow& flow) {
   auto& child = flow.frames.emplace_back();
   if (!(e.record.flags & 1) || (e.record.flags & 2)) return;
   auto argc = child.argc = load<uint32_t>(e.record.bytes.data() + 20);
+  if (!e.frame->caller && argc == 1) {
+    auto it = trace_.tasks.find(e.frame->parent);
+    if (it != trace_.tasks.end() && it->second.resume && it->second.name == "promise") {
+      auto writer = flow.scheduled.find(it->second.parent);
+      if (writer != flow.scheduled.end()) {
+        child.asyncWriter = writer->second;
+        flow.scheduled.erase(writer);
+      }
+    }
+  }
   if (!e.frame->caller || flow.frames.size() < 2) return;
   auto& caller = flow.frames[flow.frames.size() - 2];
   if (!caller.natives.empty()) {
@@ -94,6 +104,14 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
       case Mutation::Write: {
+        if (auto v = flow.memory.find(field.object)) {
+          auto i = indexKey(field.key);
+          if (i < v->length() && v->covers(i * v->width, v->width)) {
+            flow.memory.stores[v->store].write(v->offset + i * v->width, v->width, f.last);
+            access(f.last, "write", field.object, *v, i * v->width, v->width);
+            break;
+          }
+        }
         auto& fields = flow.properties[field.object];
         if (fields.length != unknownLength && field.key == string("l\0e\0n\0g\0t\0h\0", 12))
           fields.truncate(mutation.length);
@@ -195,13 +213,21 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     else unknown = Unknown::Environment;
   } else if (op == "GetProp" || op == "GetElem") {
     auto key = property(e, num, atom);
-    auto it = flow.properties.find(key.object);
-    auto producer = it == flow.properties.end() ? 0 : it->second.get(key.key);
-    if (producer) inputs.push_back(producer);
-    unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
-    if (producer && it->second.own && inputs.back() == producer && inputs.size() > 1 &&
-        std::find(inputs.begin(), inputs.end(), outside) != inputs.end())
-      unknown = Unknown::WindowInput;
+    auto v = flow.memory.find(key.object);
+    auto i = v ? indexKey(key.key) : unknownLength;
+    if (v && i != unknownLength && i < v->length() && v->covers(i * v->width, v->width) &&
+        elementWidth(className(e.inputs))) {
+      auto start = i * v->width;
+      bool known = flow.memory.stores[v->store].read(v->offset + start, v->width, inputs);
+      access(Ref(nodes_.size()), "read", key.object, *v, start, v->width);
+      if (!known && unknown == Unknown::None) unknown = Unknown::NativeGap;
+    } else {
+      auto it = flow.properties.find(key.object);
+      auto producer = it == flow.properties.end() ? 0 : it->second.get(key.key);
+      if (producer) inputs.push_back(producer);
+      if (unknown == Unknown::None)
+        unknown = !producer ? Unknown::Heap : it->second.own ? Unknown::None : Unknown::Observed;
+    }
   } else if (oneOf(op, {"GetPropSuper", "GetElemSuper", "GetAliasedDebugVar", "GetImport",
                         "GetBoundName"})) {
     unknown = Unknown::Other;
@@ -263,6 +289,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
 
 inline void Graph::record(const Event& e) {
   auto kind = e.record.kind;
+  if (kind == Kind::Task) return schedule(e, flows_[e.stream->id]);
   if (!e.scoped() && kind != Kind::Arguments) return;
   auto& flow = flows_[e.stream->id];
   if (kind == Kind::Enter) return enter(e, flow);
@@ -275,6 +302,16 @@ inline void Graph::record(const Event& e) {
     case Kind::Native: return native(e, flow, f);
     case Kind::Arguments: {
       auto id = e.record.body().get<uint32_t>();
+      if (f.asyncWriter && id == e.stream->top().id && className(e.inputs) == "ArrayBuffer") {
+        auto buffer = identity(e.inputs);
+        if (buffer && !flow.memory.find(buffer)) {
+          auto& v = flow.memory.buffer(buffer);
+          flow.memory.stores[buffer].write(0, maxBytes, f.asyncWriter);
+          access(f.asyncWriter, "async_result", buffer, v, 0, unknownLength);
+          f.args = {f.asyncWriter};
+        }
+        f.asyncWriter = 0;
+      }
       if (!id || f.natives.empty() || e.stream->natives.empty() ||
           id != e.stream->natives.back().id) break;
       auto& call = f.natives.back();
@@ -311,6 +348,9 @@ inline void Graph::end(Trace& t) {
       }
     }
   }
+  for (auto& [sid, flow] : flows_)
+    for (auto& [id, store] : flow.memory.stores)
+      if (store.buffer) buffers_[{sid, id}] = store.buffer;
   flows_.clear();
 }
 

@@ -401,6 +401,60 @@ class BytecodeTests(unittest.TestCase):
         arg, = [n for n in cut.nodes.values() if n.op == "GetArg"]
         self.assertEqual(arg.opaque, "window input")
 
+    def test_backing_store(self):
+        cases = (
+            ("x[0]=a; x[1]=b; return y[0]", [0, 1]),
+            ("x[0]=a; x[1]=b; return y[1]", []),
+            ("y[1]=a; x[2]=b; return x[3]", [0]),
+            ("y[1]=a; x[2]=b; return y[1]", [0, 1]),
+            ("y[1]=a; x[2]=b; return x[2]", [1]),
+            ("x[1]=a; x[2]=b; return x.subarray(1,3)[1]", [1]),
+            ("x[1]=a; x[2]=b; return x.subarray(-7,-5)[1]", [1]),
+            ("x[0]=a; let z=x.slice(0,1); x[0]=b; return z[0]", [0]),
+            ("x[1]=a; let z=new Uint8Array(x); x[1]=b; return z[1]", [0]),
+            ("x[0]=a; x.set([b],0); return y[0]", [1]),
+            ("y[0]=a; x.fill(b,0,2); return y[0]", [1]),
+            ("x[0]=a; x.set(new Uint8Array([b]),1); return y[0]", [0, 1]),
+            ("x[1]=a; new DataView(buf).setUint16(3,b); return x[1]", [1]),
+            ("x[1]=a; x[2]=b; return new DataView(buf,2).getUint16(1)", [0, 1]),
+            ("let z=new Uint8Array(8);z[0]=b;x[0]=a;return new Uint8Array(z.buffer)[0]", [1]),
+        )
+        for i, (body, sources) in enumerate(cases):
+            path = self.directory / f"alias-{i}"
+            with self.subTest(case=body), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""function f(a,b) {
+                    const buf=new ArrayBuffer(12);
+                    const x=new Uint8Array(buf,2,8), y=new Uint16Array(buf,2,4);
+                    """ + body + "} f(41,42)", filename=ROOT)
+            graph = Analysis(Trace(path))
+            args = [n.index for n in graph.nodes.values() if n.op == "Int8" and n.values in ((41,), (42,))]
+            self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+            mem = [r["memory"] for r in graph.slice() if "memory" in r]
+            self.assertTrue(any(x["kind"] == "read" for x in mem), body)
+            if i == 0:
+                self.assertEqual([(x["offset"], x["bytes"]) for x in mem if x["kind"] == "write"],
+                                 [(2, 1), (3, 1)])
+                self.assertEqual(len({x["buffer"] for x in mem}), 1)
+
+    def test_encoding_and_buffer_copy(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                let a=new TextEncoder().encode("abc");
+                let b=new Uint8Array(a.subarray(0,2));
+                let c=new Uint8Array(b.buffer);
+                String.fromCharCode(c[0],c[1])
+            """, filename=ROOT), "ab")
+        g = Analysis(Trace(self.path))
+        rows = list(g.slice())
+        writes = [r for r in rows if r.get("memory", {}).get("kind") == "native_write"]
+        self.assertEqual([r["operand"] for r in writes], ["encode", "Uint8Array"])
+        reads = [r for r in rows if r.get("memory", {}).get("kind") == "read"]
+        self.assertEqual(len(reads), 2)
+        for r in reads:
+            self.assertIn(writes[1]["id"], r["inputs"])
+            self.assertEqual(r["memory"]["buffer"], writes[1]["memory"]["buffer"])
+            self.assertNotIn("unknown", r)
+
     def test_determinism(self):
         def run(seed, name):
             path = self.directory / name
