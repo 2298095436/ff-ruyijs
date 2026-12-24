@@ -734,6 +734,38 @@ class BytecodeTests(unittest.TestCase):
                             self.assertFalse(cut.nodes[r.index].deps)
                     self.assertEqual(cut.nodes[missing.index].opaque, "unmodeled_frame_input")
 
+    def test_evaluation_straddling_window_start(self):
+        for i, expr in enumerate((
+            "const v=[41,42]; (()=>0)(); f.apply(40,v)",
+            "f.apply(40,{get 0(){return 41},1:42,length:2})",
+            "f.apply(40,{get length(){return 2},0:41,get 1(){return 42}})",
+            "f.apply(40,[41,42].slice())",
+            "Reflect.apply(f,40,[41,42])",
+            "f.call(null,...[41,42])",
+        )):
+            path = self.directory / f"straddle-{i}.rbc"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("function f(x,y){'use strict';return y} " + expr,
+                                          filename=ROOT), 42)
+            index = Index(path)
+            index.build()
+            trace, events = self.read(path)
+            frame, = [e["frame"] for e in events if e["kind"] == "enter" and
+                      trace.scripts[e["stream"], e["script"]].name == "f"]
+            nodes = list(Analysis(Trace(path)).nodes.values())
+            arg, = [n for n in nodes if n.frame == frame and n.op in ("GetArg", "GetFrameArg")]
+            writer, = arg.deps
+            first = next(n.index for n in nodes if n.op == "Int8" and n.values == (41,))
+            for start in (first, writer, writer + 1, arg.index):
+                out = self.directory / f"straddle-{i}-{start}.rbw"
+                if not out.exists():
+                    index.extract(out, first=start)
+                for selection in (index.trace(first=start), Trace(out)):
+                    actual = Analysis(selection).nodes[arg.index]
+                    self.assertEqual(actual.opaque, "window input" if start > writer else "",
+                                     (expr, start, actual))
+                    self.assertEqual(actual.deps, () if start > writer else (writer,))
+
     def test_native_argument_window_evidence(self):
         for i, expr in enumerate(("String.fromCharCode(41,42)",
                                   "String.fromCharCode.call(null,41,42)",

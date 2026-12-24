@@ -441,6 +441,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         if (view) possibleWrite(flow, call, targetId);
         return false;
       }
+      if (from && from->indexed) observedStores_[call.node].push_back(from->store);
       if (!view) {
         for (auto [index, reason] : source->missing()) {
           auto key = numericKey(index);
@@ -829,10 +830,11 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.args.resize(call.argc);
       if (outer && outer->invoked) outer->forwarded = true;
     }
-    for (auto slot : cut->second) {
+    for (auto [slot, event] : cut->second) {
       if (slot == receiverSlot) {
-        if (!call.thisArg) call.thisArg = outside;
-      } else if (slot < call.args.size() && !call.args[slot]) call.args[slot] = outside;
+        if (!available(call.thisArg)) call.thisArg = sourceRef(event);
+      } else if (slot < call.args.size() && !available(call.args[slot]))
+        call.args[slot] = sourceRef(event);
     }
   }
   if (!(trace_.header.options & ObjectIds) && call.positional) literalArgs(e, f, call);

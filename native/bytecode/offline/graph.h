@@ -778,14 +778,24 @@ class Graph : public All {
   void enter(const Event&, Flow&);
   void leave(const Event&, Flow&);
   void commit(const Event&, Flow&, Activation&);
-  static void applyCut(Activation& f, const Stream& s, uint32_t frame) {
+  Ref sourceRef(uint64_t event) const {
+    if (!event) return outside;
+    auto ref = find(event);
+    require(ref, "missing forwarded event");
+    return ref;
+  }
+  void applyCut(Activation& f, const Stream& s, uint32_t frame) const {
     auto it = s.cutArguments.find(frame);
     if (it == s.cutArguments.end()) return;
-    for (auto slot : it->second) {
+    for (auto [slot, event] : it->second) {
       if (slot == receiverSlot) {
-        if (!f.receiver) f.receiver = outside;
+        if (!available(f.receiver)) f.receiver = sourceRef(event);
       } else if (slot < f.argc && (slot >= f.args.size() || !f.args[slot])) {
-        f.slots[argumentSlot | slot] = outside;
+        if (!event) f.slots[argumentSlot | slot] = outside;
+        else if (f.argc <= (1u << 20)) {
+          f.args.resize(f.argc);
+          f.args[slot] = sourceRef(event);
+        }
       }
     }
   }
@@ -802,27 +812,35 @@ class Graph : public All {
 
   void noteCut(Stream& s, uint64_t start, bool entering) const {
     auto& frames = flows_.at(s.id).frames;
-    auto prior = [&](Ref r) { return available(r) && nodes_[r].index < start; };
     for (size_t i = entering ? frames.size()-1 : 0; i < frames.size(); ++i) {
       auto& f = frames[i];
       if (!f.forwarded && !f.spread && f.gap != Unknown::NativeGap) continue;
       auto id = s.frames[i].id;
-      if (prior(f.receiver)) s.cutArguments[id].push_back(receiverSlot);
+      auto note = [&](Ref r, uint32_t slot, bool expanded) {
+        if (!available(r)) return;
+        auto event = nodes_[r].index;
+        if (event < start) s.cutArguments[id].push_back({slot, 0});
+        else if (entering && !expanded) s.cutArguments[id].push_back({slot, event});
+      };
+      note(f.receiver, receiverSlot, bool(f.expanded.receiver));
       for (size_t k = 0; k < f.args.size(); ++k)
-        if (prior(f.args[k])) s.cutArguments[id].push_back(k);
+        note(f.args[k], k, bool(f.expanded.at(k)));
     }
   }
   // JS frames and native invocations share the stream's monotone id space.
   // Keep only positional evidence, never the values from before the window.
   void noteNativeCut(Stream& s, uint64_t start) const {
-    auto& call = flows_.at(s.id).frames.back().natives.back();
+    auto& f = flows_.at(s.id).frames.back();
+    auto& call = f.natives.back();
     if (!call.positional || call.argc > (1u << 20)) return;
-    auto note = [&](Ref r, uint32_t slot) {
-      if (available(r) && nodes_[r].index < start)
-        s.cutArguments[s.natives.back().id].push_back(slot);
+    auto note = [&](Ref r, uint32_t slot, bool expanded) {
+      if (!available(r)) return;
+      auto event = nodes_[r].index;
+      if (event < start || (!expanded && (f.natives.size() > 1 || f.spreadArray)))
+        s.cutArguments[s.natives.back().id].push_back({slot, event < start ? 0 : event});
     };
-    note(call.thisArg, receiverSlot);
-    for (size_t i = 0; i < call.args.size(); ++i) note(call.args[i], i);
+    note(call.thisArg, receiverSlot, bool(call.expanded.receiver));
+    for (size_t i = 0; i < call.args.size(); ++i) note(call.args[i], i, bool(call.expanded.at(i)));
   }
   Edges deps(const Node& n) const { return Edges(edges_).subspan(n.first, n.count); }
   Bytes valuesOf(const Node& n, Bytes* name = nullptr) const {

@@ -109,9 +109,10 @@ struct Stream {
   std::unordered_map<uint32_t, Script> scripts;
   std::vector<Frame> frames;
   std::vector<NativeState> natives;
-  // Forwarded positions with a proven producer preceding the window. No
-  // original argument values or graph references cross the boundary.
-  std::map<uint32_t, std::vector<uint32_t>> cutArguments;
+  // Zero means a proven producer preceding the window. A nonzero event
+  // belongs to the window, even if the argument container does not.
+  struct ArgumentSource { uint32_t slot; uint64_t event; };
+  std::map<uint32_t, std::vector<ArgumentSource>> cutArguments;
   Args args{};
   bool closed = false;
   std::array<uint64_t, 5> counters{};
