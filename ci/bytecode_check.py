@@ -1035,6 +1035,7 @@ class BytecodeTests(unittest.TestCase):
     def test_forwarded_char_code_concat(self):
         for i, body in enumerate((
                 "let code=a[i]; const ch=String.fromCharCode(code); s+=ch",
+                "s=s.concat(String.fromCharCode(a[i]))",
                 "s+=String.fromCharCode.call(null,a[i])",
                 "s+=String.fromCharCode.apply(null,[a[i]])",
                 "s+=Function.prototype.call.call(String.fromCharCode,null,a[i])")):
@@ -1052,13 +1053,29 @@ class BytecodeTests(unittest.TestCase):
             raw = list(graph.slice())
             run, = [r for r in graph.slice(fold=True) if r["op"] == "CharCodeConcat"]
             self.assertEqual((run["count"], run["memory"]["bytes"]), (7, 7))
-            for kind in ("GetElem", "InitLexical", "InitElemArray", "Native", "Call", "NewArray"):
+            for kind in ("GetElem", "InitLexical", "InitElemArray", "Native", "Call", "NewArray",
+                         "FunctionThis", "GetActualArg", "ToString", "Return", "Add", "Zero"):
                 ids = [r["id"] for r in raw if r["op"] == kind]
                 if not ids:
                     continue
                 stop = ids[len(ids)//2]
                 visible = {r["id"]: r["op"] for r in graph.slice(stop_at=[stop], fold=True)}
                 self.assertEqual(visible.get(stop), "Input", (body, kind))
+
+    def test_custom_concat_is_not_folded(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            self.assertEqual(ctx.eval("""
+                function concat(s, ch) { return ch + s }
+                function run() {
+                    const a = new Uint8Array([65,66,67,68]);
+                    let s = '>';
+                    for (let i=0; i<a.length; i++) s=concat(s,String.fromCharCode(a[i]));
+                    return s;
+                }
+                run()
+            """, filename=ROOT), "DCBA>")
+        g = Analysis(Trace(self.path))
+        self.assertFalse(any(r["op"] == "CharCodeConcat" for r in g.slice(fold=True)))
 
     def test_char_code_sources(self):
         for expr, field, expected in (("a[i]", "start_index", 0), ("i+65", "start_code", 65)):

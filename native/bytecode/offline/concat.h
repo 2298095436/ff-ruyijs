@@ -4,11 +4,45 @@
 
 namespace ruyijs::bytecode::offline {
 
+// SpiderMonkey's one-argument String.prototype.concat is self-hosted.
+// Check the actual return path, including the argument index, before
+// replacing a call by the corresponding pair of string operands.
+inline std::pair<Ref, Ref> Graph::concatOperands(const Walk& walk, Ref call) const {
+  auto& site = nodes_[call];
+  if (site.count != 1) return {};
+  auto ret = deps(site)[0];
+  auto& result = nodes_[ret];
+  if (ret <= call || result.native || result.stream != site.stream) return {};
+  auto& s = trace_.streams.at(site.stream);
+  auto& script = s.script(result.script);
+  if (!(script.flags & 1) || !named(script.name, "concat")) return {};
+  auto is = [&](Ref r, string_view name, unsigned count) {
+    auto& n = nodes_[r];
+    return r > call && !n.native && n.frame == result.frame && n.script == result.script &&
+           n.count == count && n.unknown == Unknown::None && !(walk.flags[r] & Walk::Input) &&
+           s.dict[script.code[n.pc]].name == name;
+  };
+  auto unary = [&](Ref r, string_view name) -> Ref {
+    return is(r, name, 1) ? deps(nodes_[r])[0] : 0;
+  };
+  auto add = unary(ret, "Return");
+  if (!is(add, "Add", 2)) return {};
+  auto parts = deps(nodes_[add]);
+  auto left = parts[0];
+  for (auto name : {"GetLocal", "SetLocal", "ToString", "GetLocal", "SetLocal", "FunctionThis"})
+    left = unary(left, name);
+  auto arg = unary(parts[1], "ToString");
+  if (!left || left >= call || !is(arg, "GetActualArg", 2)) return {};
+  auto inputs = deps(nodes_[arg]);
+  if (!is(inputs[0], "Zero", 0) || inputs[1] >= call) return {};
+  return {left, inputs[1]};
+}
+
 // Collapse only the displayed walk. The original graph remains available to
 // taint, random access and queries with an explicit stop inside the loop.
 inline bool Graph::charRun(Walk& walk, Ref root) const {
   auto& end = nodes_[root];
-  if (end.native || end.count != 2 || end.unknown != Unknown::None ||
+  if (end.native || (end.count != 2 && end.count != 1) || end.unknown != Unknown::None ||
       !tagged(valuesOf(end), Tag::String)) return false;
   auto& s = trace_.streams.at(end.stream);
   auto op = [&](Ref ref) -> string_view {
@@ -17,7 +51,8 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
         (walk.flags[ref] & Walk::Input)) return {};
     return s.dict[s.script(n.script).code[n.pc]].name;
   };
-  if (op(root) != "Add") return false;
+  auto operation = op(root);
+  if (operation != "Add" && operation != "Call") return false;
   auto strip = [&](Ref ref) {
     while (nodes_[ref].count == 1 && oneOf(op(ref), {"GetLocal", "SetLocal", "InitLexical",
              "CheckLexical", "GetArg", "GetFrameArg", "SetArg", "GetAliasedVar", "SetAliasedVar"})) {
@@ -51,9 +86,18 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
   Ref at = root, base = 0, prefix = 0;
   CharRun run;
   std::unordered_set<Ref> seen;
-  while (at && nodes_[at].pc == end.pc && op(at) == "Add" && nodes_[at].count == 2) {
-    auto pair = deps(nodes_[at]);
-    auto left = pair[0], right = strip(pair[1]);
+  while (at && nodes_[at].pc == end.pc && op(at) == operation) {
+    Ref left, right;
+    if (operation == "Call") {
+      std::tie(left, right) = concatOperands(walk, at);
+      if (!left) break;
+    } else {
+      auto pair = deps(nodes_[at]);
+      if (pair.size() != 2) break;
+      left = pair[0];
+      right = pair[1];
+    }
+    right = strip(right);
     if (left >= at || length(left) == UINT32_MAX || length(at) != length(left) + 1) break;
     auto native = character(right);
     if (!native) break;

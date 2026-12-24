@@ -613,6 +613,7 @@ class Graph : public All {
   void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
   bool binary(const Event&, Flow&, Boundary&);
   void possibleWrite(Flow&, Boundary&, uint64_t);
+  std::pair<Ref, Ref> concatOperands(const Walk&, Ref) const;
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
   bool argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
