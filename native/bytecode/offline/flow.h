@@ -107,6 +107,10 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         fields.own = f.direct;
         size_t off = op == "Rest" ? formals - 1 : 0;
         bool mapped = op == "Arguments" && (info.entry->flags & 2);
+        if (op == "Arguments") {
+          fields.argumentsLength = true;
+          fields.arrayLikeLength = f.argc;
+        }
         if (op == "Rest") fields.length = f.args.size() > off ? f.args.size() - off : 0;
         for (size_t i = off; i < f.args.size(); ++i) {
           if (!available(f.args[i])) continue;
@@ -142,10 +146,15 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         }
         auto& fields = flow.properties[field.object];
         if (!fields.writable(field.key) && !op.starts_with("Init")) break;
-        if (fields.length != unknownLength && lengthKey(field.key))
-          fields.truncate(mutation.length);
+        bool hiddenLength = false;
+        if (lengthKey(field.key)) {
+          if (fields.length != unknownLength) fields.truncate(mutation.length);
+          else fields.arrayLikeLength = mutation.length;
+          hiddenLength = fields.argumentsLength && !fields.get(field.key);
+        }
         fields.put(field.key, f.last, mutation.child);
-        if (op == "InitHiddenProp" || op == "InitHiddenElem") fields.enumerable(field.key, false);
+        if (hiddenLength || op == "InitHiddenProp" || op == "InitHiddenElem")
+          fields.enumerable(field.key, false);
         break;
       }
       case Mutation::Delete:

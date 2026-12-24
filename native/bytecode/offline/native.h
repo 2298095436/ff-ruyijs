@@ -69,10 +69,13 @@ inline void Graph::summarized(Boundary& call, string_view name, Edges refs, Unkn
 
 inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   auto id = identity(call.receiver);
-  if (!id || !arrayMethod(call) || !call.positional) return false;
+  bool borrowed = oneOf(className(call.receiver), {"Object", "Arguments"}) &&
+                  (call.is("pop") || call.is("join"));
+  if (!id || !(arrayMethod(call) || borrowed) || !call.positional) return false;
   auto& fields = flow.properties[id];
+  if (borrowed && (!fields.own || fields.arrayLikeLength > UINT32_MAX)) return false;
   if (!call.calls.empty()) {
-    if (!call.is("join") && !call.is("slice")) fields = {};
+    if (!borrowed && !call.is("join") && !call.is("slice")) fields = {};
     return false;
   }
   if (call.is("push") || call.is("unshift")) {
@@ -96,16 +99,20 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
     summarized(call, call.is("push") ? "Array.push" : "Array.unshift", call.args);
     return true;
   }
+  auto& length = borrowed ? fields.arrayLikeLength : fields.length;
+  auto lengthName = string("l\0e\0n\0g\0t\0h\0", 12);
+  auto lengthWriter = borrowed ? fields.get(lengthName) : 0;
   if (call.is("join")) {
     Observations elements;
     bool known = collect(flow, call.node, elements, id, true);
     Refs refs{call.thisArg};
-    if (!call.args.empty() && fields.length > 1) refs.push_back(call.args.front());
+    if (lengthWriter) refs.push_back(lengthWriter);
+    if (!call.args.empty() && length > 1) refs.push_back(call.args.front());
     refs.insert(refs.end(), elements.writes.begin(), elements.writes.end());
     summarized(call, "Array.join", refs, known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
-  if (fields.length == unknownLength) return false;
+  if (length == unknownLength) return false;
   if (call.is("slice")) {
     auto dest = identity(e.inputs);
     if (!dest || dest == id || className(e.inputs) != "Array" || !fields.own) return false;
@@ -135,21 +142,23 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
                fields.own ? Unknown::None : Unknown::NativeGap);
     return true;
   }
-  auto key = numericKey(call.is("shift") || !fields.length ? 0 : fields.length - 1);
-  auto ref = fields.get(key);
+  auto key = numericKey(call.is("shift") || !length ? 0 : length - 1);
+  auto ref = length ? fields.get(key) : 0;
   auto child = fields.child(key);
-  bool known = !fields.length || (ref && child == identity(e.inputs));
+  bool known = !length || (ref && child == identity(e.inputs));
   Refs refs{call.thisArg};
+  if (lengthWriter) refs.push_back(lengthWriter);
   if (ref && known) {
     if (auto a = fields.argument(key))
       known = argumentBytes(call.node, *a->bytes, a->offset, 1, refs);
     else refs.push_back(ref);
   }
-  if (fields.length) {
+  if (length) {
     if (call.is("shift")) fields.shift(-1);
     else {
+      if (borrowed) flow.detachArgument(fields, key);
       fields.erase(key);
-      --fields.length;
+      --length;
     }
   }
   summarized(call, call.is("pop") ? "Array.pop" : "Array.shift", refs,
@@ -224,7 +233,10 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       fields.own = false;
       return false;
     }
-    if (type == "Array" && lengthKey(key.key)) fields.truncate(arrayLength(call.argument(3)));
+    if (lengthKey(key.key)) {
+      if (type == "Array") fields.truncate(arrayLength(call.argument(3)));
+      else fields.arrayLikeLength = arrayLength(call.argument(3));
+    }
     fields.put(key.key, call.node, identity(call.argument(3)));
     if (!writable) flow.detachArgument(fields, key.key);
     fields.enumerable(key.key, enumerable);
@@ -303,7 +315,8 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
                target.partial.empty() ? Unknown::None : Unknown::NativeGap);
     return true;
   }
-  bool arrayOf = call.is("of") && className(call.receiver) == "Function";
+  bool unbound = tagged(call.receiver, Tag::Null) || tagged(call.receiver, Tag::Undefined);
+  bool arrayOf = call.is("of") && (className(call.receiver) == "Function" || unbound);
   if ((call.is("Array") || call.is("std_Array") || arrayOf) && identity(e.inputs) &&
       className(e.inputs) == "Array") {
     auto& fields = flow.properties[identity(e.inputs)];
@@ -363,7 +376,8 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
-  if (call.is("stringify") && className(call.receiver) == "JSON" && call.argc) {
+  if (call.is("stringify") && (className(call.receiver) == "JSON" || unbound) && call.argc &&
+      (tagged(e.inputs, Tag::String) || tagged(e.inputs, Tag::Undefined))) {
     auto first = call.argument(0);
     Observations data;
     PropertyList list;

@@ -139,7 +139,9 @@ class Fields {
   };
   std::vector<Partial> partial;
   bool own = false;
+  bool argumentsLength = false;
   uint64_t length = unknownLength;
+  uint64_t arrayLikeLength = unknownLength;
   void put(const string& key, Ref ref, uint64_t child = 0) {
     auto [it, added] = positions_.try_emplace(key, writers_.size());
     if (added) {
@@ -188,6 +190,10 @@ class Fields {
     return arg == arguments_.end() ? nullptr : &arg->second;
   }
   void erase(const string& key) {
+    if (lengthKey(key)) {
+      arrayLikeLength = unknownLength;
+      argumentsLength = false;
+    }
     auto it = positions_.find(key);
     if (it == positions_.end()) return;
     writers_[it->second] = 0;
@@ -363,7 +369,10 @@ struct Flow {
         continue;
       }
       auto& fields = it->second;
+      auto length = arrayOnly && object == id && fields.length == unknownLength
+                        ? fields.arrayLikeLength : fields.length;
       if (!fields.own && !typed) known = false;
+      if (arrayOnly && object == id && length == unknownLength) known = false;
       if (fields.length == unknownLength && !arrayOnly) {
         for (auto& p : fields.partial) {
           if (!filter && !p.enumerable) continue;
@@ -376,9 +385,9 @@ struct Flow {
       }
       size_t count = 0;
       fields.each([&](auto& key, Ref ref, uint64_t child) {
-        if (fields.length != unknownLength || arrayOnly) {
+        if (length != unknownLength || arrayOnly) {
           auto index = indexKey(key);
-          if (index >= fields.length) return;
+          if (index >= length) return;
           ++count;
         } else if (filter) {
           // A JSON property list includes specified non-enumerable fields.
@@ -389,7 +398,7 @@ struct Flow {
         } else if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
         if (child) pending.push_back(child);
       });
-      if (fields.length != unknownLength && count != fields.length) known = false;
+      if (length != unknownLength && count != length) known = false;
     }
     std::sort(inputs.writes.begin(), inputs.writes.end());
     return known;
