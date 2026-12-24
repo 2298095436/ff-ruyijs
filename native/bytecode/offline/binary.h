@@ -59,7 +59,7 @@ inline void Graph::schedule(const Event& e, Flow& flow) {
   if (it != flow.promises.end()) flow.scheduled.emplace(id, it->second);
 }
 
-inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
+inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call, uint64_t iterableList) {
   auto& memory = flow.memory;
   auto id = identity(e.inputs), receiver = identity(call.receiver);
   auto type = className(e.inputs), owner = className(call.receiver);
@@ -125,21 +125,22 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
           refs.push_back(writer);
         }) && bounded;
   };
-  auto copyArray = [&](const Fields& fields, unsigned targetWidth) {
-    if (fields.length == unknownLength) return false;
-    if (fields.lengthSource) refs.push_back(fields.lengthSource);
+  auto copyArray = [&](const Fields& fields, unsigned targetWidth, uint64_t length,
+                       Ref lengthSource) {
+    if (length == unknownLength) return false;
+    if (lengthSource) refs.push_back(lengthSource);
     auto& copy = transfers_[ref];
     copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.toWidth = targetWidth;
     bool known = fields.own;
     for (auto [i, gap] : fields.missing()) {
-      if (i >= fields.length) continue;
+      if (i >= length) continue;
       elementGap = withGap(elementGap, gap);
       copy.ranges.push_back({i, uint64_t(i) + 1, gap == Unknown::WindowInput ? outside : 0});
     }
     fields.each([&](auto& key, Ref writer, uint64_t) {
       auto i = indexKey(key);
-      if (i >= fields.length) return;
+      if (i >= length) return;
       copy.ranges.push_back({i, i+1, writer});
       if (auto arg = fields.argument(key)) arraySources_[ref].emplace(i, *arg);
     });
@@ -155,7 +156,20 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
             })) known = false;
       } else refs.push_back(range.writer);
     }
-    return known && copy.ranges.size() == fields.length;
+    return known && copy.ranges.size() == length;
+  };
+  auto copyElements = [&](unsigned targetWidth, uint64_t& length) {
+    auto it = flow.properties.find(iterableList ? iterableList : src);
+    if (it == flow.properties.end()) return false;
+    auto& fields = it->second;
+    if (iterableList || srcType == "Array") {
+      length = fields.length;
+      return copyArray(fields, targetWidth, length, fields.lengthSource);
+    }
+    if (!oneOf(srcType, {"Object", "Arguments"}) || !fields.own || fields.hasAccessors ||
+        fields.arrayLikeLength > UINT32_MAX) return false;
+    length = fields.arrayLikeLength;
+    return copyArray(fields, targetWidth, length, fields.get(string("l\0e\0n\0g\0t\0h\0", 12)));
   };
   auto write = [&](const View& to, uint64_t begin, uint64_t size) {
     memory.stores[to.store].write(to.offset + begin, size, ref);
@@ -166,7 +180,8 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto it = flow.properties.find(identity(array));
     if (className(array) != "Array" || it == flow.properties.end() ||
         source->bytes == unknownLength || source->length() != it->second.length) return false;
-    bool known = copyArray(it->second, source->width);
+    auto& fields = it->second;
+    bool known = copyArray(fields, source->width, fields.length, fields.lengthSource);
     memory.stores[source->store].write(source->offset, source->bytes, ref);
     access(ref, "native_write", src, *source, 0, source->bytes);
     return finish("TypedArray.from", known);
@@ -247,13 +262,11 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     consume(1);
     bool known = true;
     uint64_t length = optionalIndex(first, 0);
-    if (source && elementWidth(srcType)) {
+    if (!iterableList && source && elementWidth(srcType)) {
       length = source->length();
       known = copyFrom(*source, 0, source->bytes, width);
-    } else if (src && srcType == "Array") {
-      auto& fields = flow.properties[src];
-      length = fields.length;
-      known = copyArray(fields, width);
+    } else if (iterableList || (src && oneOf(srcType, {"Array", "Object", "Arguments"}))) {
+      known = copyElements(width, length);
     } else if (!srcType.empty()) known = false;
     auto bytes = length <= maxBytes / width ? length * width : unknownLength;
     auto& v = memory.create(id, bytes, width, ref);
@@ -341,11 +354,18 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     access(ref, "read_range", receiver, *view, 0, view->bytes);
     return finish("TypedArray.join", readBytes(flow, ref, *view, 0, view->bytes, refs));
   }
-  if (view && id == receiver && elementWidth(owner) && call.is("reverse") &&
-      view->bytes != unknownLength && call.positional) {
+  if (view && id && type == owner && elementWidth(owner) && view->bytes != unknownLength &&
+      call.positional && ((id == receiver && call.is("reverse")) ||
+                          (id != receiver && call.is("toReversed")))) {
     refs.resize(1);
     bool known = copyFrom(*view, 0, view->bytes, view->width);
     transfers_.at(ref).reverseWidth = view->width;
+    if (id != receiver) {
+      auto& copy = memory.create(id, view->bytes, view->width, ref);
+      allocations_[{e.stream->id, id}] = ref;
+      access(ref, "native_write", id, copy, 0, copy.bytes);
+      return finish("TypedArray.toReversed", known);
+    }
     write(*view, 0, view->bytes);
     return finish("TypedArray.reverse", known);
   }
@@ -357,10 +377,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     if (source && elementWidth(srcType)) {
       length = source->length();
       known = copyFrom(*source, 0, source->bytes, view->width);
-    } else if (src && srcType == "Array") {
-      length = flow.properties[src].length;
-      known = copyArray(flow.properties[src], view->width);
-    }
+    } else if (src) known = copyElements(view->width, length);
     if (at > maxBytes / view->width || length > maxBytes / view->width ||
         !view->covers(at * view->width, length * view->width)) {
       transfers_.erase(ref);

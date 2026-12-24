@@ -384,8 +384,10 @@ struct Boundary {
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
   bool helperLength = false, copyProperties = false, initPacked = false;
+  bool intrinsicApply = false;
 
   bool is(string_view label) const { return named(name, label); }
+  bool applies() const { return intrinsicApply || is("apply"); }
   Bytes argument(size_t i) const {
     Cursor cur(actuals);
     while (cur.left()) {
@@ -692,7 +694,7 @@ class Graph : public All {
     });
   }
   void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
-  bool binary(const Event&, Flow&, Boundary&);
+  bool binary(const Event&, Flow&, Boundary&, uint64_t iterableList = 0);
   void possibleWrite(Flow&, Boundary&, uint64_t);
   std::pair<Ref, Ref> concatOperands(const Walk&, Ref) const;
   bool charRun(Walk&, Ref) const;

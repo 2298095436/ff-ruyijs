@@ -236,6 +236,16 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     return false;
   }
   if (call.calls.empty() && binary(e, flow, call)) return true;
+  // Constructors consuming an iterable first materialize a list in the
+  // self-hosted helper. Its own writes are the values actually copied.
+  if (call.constructing && call.calls.size() == 1 && elementWidth(className(e.inputs))) {
+    auto& ret = nodes_[call.calls.front()];
+    auto& script = e.stream->script(ret.script);
+    auto list = valuesOf(ret);
+    if (!ret.native && (script.flags & 1) && named(script.name, "IterableToList") &&
+        e.stream->dict[script.code[ret.pc]].name == "Return" && className(list) == "Array" &&
+        identity(list) && binary(e, flow, call, identity(list))) return true;
+  }
   if (!call.positional || !call.calls.empty()) {
     if (call.copyProperties || call.is("assign")) {
       if (auto id = identity(call.argument(0))) flow.properties[id] = {};
@@ -550,7 +560,7 @@ inline void appendActuals(const Fields& fields, Refs& args, ExpandedArguments& e
 // getter may replace earlier or later slots while that list is being built.
 inline bool applyGetter(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver) {
   if (argc || !outer.node || !outer.positional || outer.constructing || outer.invoked ||
-      !outer.is("apply") || className(outer.receiver) != "Function" || outer.args.size() < 2 ||
+      !outer.applies() || className(outer.receiver) != "Function" || outer.args.size() < 2 ||
       outer.calls.size() != (outer.reads ? outer.reads->getters : 0)) return false;
   auto array = outer.argument(1);
   auto id = identity(array);
@@ -581,7 +591,7 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
   if (!outer.node || !outer.positional || outer.constructing || outer.invoked ||
       outer.calls.size() != (outer.reads ? outer.reads->getters : 0) ||
       className(outer.receiver) != "Function" ||
-      !(outer.is("call") || outer.is("apply"))) return false;
+      !(outer.is("call") || outer.applies())) return false;
   outer.invoked = true;
   auto actual = outer.argument(0);
   if (outer.argc ? !std::equal(actual.begin(), actual.end(), receiver.begin(), receiver.end())
@@ -639,7 +649,7 @@ inline bool forward(Flow& flow, Boundary& outer, uint32_t argc, Bytes receiver,
 // Without stable ids, only use an unbroken chain of literal initializers
 // or this activation's own, unmodified arguments object.
 inline void Graph::literalArgs(const Event& e, const Activation& f, Boundary& call) const {
-  if (call.args.size() < 2 || !call.is("apply")) return;
+  if (call.args.size() < 2 || !call.applies()) return;
   auto ref = call.args[1];
   bool local = false;
   Refs literal;
@@ -688,7 +698,7 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
   auto outer = f.natives.empty() ? nullptr : &f.natives.back();
   auto id = identity(call.receiver);
   if (outer && call.is("length") && elementWidth(className(call.receiver)) && id &&
-      ((outer->is("apply") && id == identity(outer->argument(1))) ||
+      ((outer->applies() && id == identity(outer->argument(1))) ||
        (outer->is("join") && id == identity(outer->receiver)))) {
     call.helperLength = true;
     if (outer->is("join")) scratch_.push_back(outer->thisArg);
@@ -713,6 +723,13 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.positional = true;
       call.thisArg = inputs[1];
       call.args.assign(inputs.begin() + 2, inputs.begin() + 2 + call.argc);
+      // Reflect.apply uses the original Function.prototype.apply intrinsic.
+      if ((e.frame->entry->flags & 1) && call.is("std_Function_apply") && available(inputs[0])) {
+        auto& callee = nodes_[inputs[0]];
+        call.intrinsicApply = !callee.native && callee.frame == n.frame &&
+            e.stream->dict[e.frame->entry->code[callee.pc]].name == "GetIntrinsic" &&
+            named(e.frame->entry->atom(callee.pc), "std_Function_apply");
+      }
       // Some self-hosted intrinsics exceed kPreview. Check the GetIntrinsic
       // at the call site, full length and both previews together.
       if (op.name == "CallIgnoresRv" && available(inputs[0]) &&
@@ -768,7 +785,7 @@ inline void Graph::nativeEnd(const Event& e, Flow& flow, Activation& f) {
         call.calls.size() == 1 + (call.reads ? call.reads->getters : 0)) {
       // The target result already reaches exactly the consumed getter slots.
       if (call.reads) call.calls = {call.calls.back()};
-      summarized(call, call.is("apply") ? "Function.apply" : "Function.call", {});
+      summarized(call, call.applies() ? "Function.apply" : "Function.call", {});
       modeled = true;
     } else if (e.record.flags) modeled = summarize(e, flow, call);
     if (modeled) {
