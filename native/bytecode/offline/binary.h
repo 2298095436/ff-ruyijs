@@ -67,6 +67,38 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     if (size == unknownLength || !from.covers(offset, size)) return false;
     return memory.stores[from.store].read(from.offset + offset, size, refs);
   };
+  auto copyFrom = [&](const View& from, uint64_t start, uint64_t size, unsigned targetWidth) {
+    if (size == unknownLength || !from.covers(start, size)) return false;
+    auto& copy = transfers_[ref];
+    copy.context = refs.size();
+    copy.source = from.store;
+    copy.offset = from.offset + start;
+    // Equal-width byte copies preserve byte positions. For conversions,
+    // every output byte may depend on the whole source element.
+    bool same = from.width == targetWidth && (type == srcType || call.is("slice") ||
+                call.is("copyWithin") || (call.is("set") && owner == srcType));
+    copy.fromWidth = same ? 1 : from.width;
+    copy.toWidth = same ? 1 : targetWidth;
+    return memory.stores[from.store].ranges(copy.offset, size,
+        [&](uint64_t first, uint64_t last, Ref writer) {
+          copy.ranges.push_back({first, last, writer});
+          refs.push_back(writer);
+        });
+  };
+  auto copyArray = [&](const Fields& fields, unsigned targetWidth) {
+    if (fields.length == unknownLength) return false;
+    auto& copy = transfers_[ref];
+    copy.context = refs.size();
+    copy.toWidth = targetWidth;
+    fields.each([&](auto& key, Ref writer, uint64_t) {
+      auto i = indexKey(key);
+      if (i < fields.length) copy.ranges.push_back({i, i+1, writer});
+    });
+    std::sort(copy.ranges.begin(), copy.ranges.end(),
+              [](auto& a, auto& b) { return a.first < b.first; });
+    for (auto& range : copy.ranges) refs.push_back(range.writer);
+    return fields.own && copy.ranges.size() == fields.length;
+  };
   auto write = [&](const View& to, uint64_t begin, uint64_t size) {
     memory.stores[to.store].write(to.offset + begin, size, ref);
     access(ref, "native_write", receiver, to, begin, size);
@@ -132,16 +164,15 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     uint64_t length = optionalIndex(first, 0);
     if (source && elementWidth(srcType)) {
       length = source->length();
-      known = read(*source, 0, source->bytes);
+      known = copyFrom(*source, 0, source->bytes, width);
     } else if (src && srcType == "Array") {
       auto& fields = flow.properties[src];
       length = fields.length;
-      Observations values;
-      known = flow.collect(values, src, true);
-      refs.insert(refs.end(), values.writes.begin(), values.writes.end());
+      known = copyArray(fields, width);
     } else if (!srcType.empty()) known = false;
     auto bytes = length <= maxBytes / width ? length * width : unknownLength;
     auto& v = memory.create(id, bytes, width, ref);
+    if (transfers_.contains(ref)) allocations_[{e.stream->id, id}] = ref;
     access(ref, "native_write", id, v, 0, bytes);
     return finish(srcType.empty() ? "TypedArray.allocate" : "TypedArray.copy",
                   known && bytes != unknownLength);
@@ -176,8 +207,9 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
       access(ref, "view", id, sub, 0, bytes);
       return finish("TypedArray.subarray");
     }
-    bool known = read(*view, offset, bytes);
+    bool known = copyFrom(*view, offset, bytes, view->width);
     auto& copy = memory.create(id, bytes, view->width, ref);
+    allocations_[{e.stream->id, id}] = ref;
     if (type == "ArrayBuffer") memory.stores[id].buffer = id;
     access(ref, "native_write", id, copy, 0, bytes);
     return finish(type == "ArrayBuffer" ? "ArrayBuffer.slice" : "TypedArray.slice", known);
@@ -193,7 +225,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
       return finish("DataView.set");
     }
     access(ref, "read", receiver, *view, start, n);
-    return finish("DataView.get", read(*view, start, n));
+    return finish("DataView.get", readBytes(flow, ref, *view, start, n, refs));
   }
   if (view && elementWidth(owner) && call.is("set")) {
     auto at = optionalIndex(call.argument(1), 0);
@@ -201,15 +233,16 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     bool known = false;
     if (source && elementWidth(srcType)) {
       length = source->length();
-      known = read(*source, 0, source->bytes);
+      known = copyFrom(*source, 0, source->bytes, view->width);
     } else if (src && srcType == "Array") {
       length = flow.properties[src].length;
-      Observations values;
-      known = flow.collect(values, src, true);
-      refs.insert(refs.end(), values.writes.begin(), values.writes.end());
+      known = copyArray(flow.properties[src], view->width);
     }
     if (at > maxBytes / view->width || length > maxBytes / view->width ||
-        !view->covers(at * view->width, length * view->width)) return false;
+        !view->covers(at * view->width, length * view->width)) {
+      transfers_.erase(ref);
+      return false;
+    }
     write(*view, at * view->width, length * view->width);
     return finish("TypedArray.set", known);
   }
@@ -220,7 +253,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     auto end = relativeIndex(call.argument(2), n, n);
     if (dest > n || start > n || end > n) return false;
     auto bytes = std::min(n - dest, std::max(start, end) - start) * view->width;
-    bool known = read(*view, start * view->width, bytes);
+    bool known = copyFrom(*view, start * view->width, bytes, view->width);
     write(*view, dest * view->width, bytes);
     return finish("TypedArray.copyWithin", known);
   }

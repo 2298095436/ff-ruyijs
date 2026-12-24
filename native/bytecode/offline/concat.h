@@ -83,6 +83,7 @@ inline bool Graph::charRun(Walk& walk, Ref root) const {
           run.range.offset = read.offset;
           run.range.bytes += read.bytes;
         }
+        run.reads.push_back(elem);
       }
       for (auto writer : data.subspan(2))
         if (seen.insert(writer).second) run.refs.push_back(writer);

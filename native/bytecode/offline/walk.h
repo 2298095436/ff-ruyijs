@@ -10,11 +10,66 @@ inline Ref Graph::find(uint64_t id) const {
   return it != nodes_.end() && it->index == id ? Ref(it - nodes_.begin()) : 0;
 }
 
+// A copy is one native event even when it spans many different writers.
+// Project only the requested output bytes back through the copy's snapshot.
+// Aggregate requests before pruning so disjoint reads can share a producer.
+inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
+  std::vector<ByteSource> pending;
+  auto select = [&](Ref writer) -> Refs& {
+    auto [it, added] = walk.selected.try_emplace(writer);
+    if (added) {
+      auto d = deps(nodes_[writer]);
+      size_t n = std::min(d.size(), transfers_.at(writer).context);
+      it->second.assign(d.begin(), d.begin()+n);
+    }
+    return it->second;
+  };
+  auto allocation = [&](uint32_t stream, uint64_t store) {
+    auto it = allocations_.find({stream, store});
+    if (it != allocations_.end() && it->second != walk.root) select(it->second);
+  };
+  for (auto r : loads) {
+    auto& a = accesses_.at(r);
+    allocation(nodes_[r].stream, a.store);
+    auto it = reads_.find(r);
+    if (it != reads_.end()) pending.insert(pending.end(), it->second.begin(), it->second.end());
+  }
+  std::set<std::tuple<Ref, uint64_t, uint64_t>> seen;
+  while (!pending.empty()) {
+    auto [begin, end, writer] = pending.back();
+    pending.pop_back();
+    if ((walk.flags[writer] & Walk::Input) || writer == walk.root ||
+        !seen.emplace(writer, begin, end).second) continue;
+    auto& t = transfers_.at(writer);
+    auto offset = accesses_.at(writer).offset;
+    if (begin < offset || end <= begin) continue;
+    auto first = t.offset + (begin - offset) / t.toWidth * t.fromWidth;
+    auto last = t.offset + ((end - 1 - offset) / t.toWidth + 1) * t.fromWidth;
+    if (t.source) allocation(nodes_[writer].stream, t.source);
+    auto& refs = select(writer);
+    auto it = std::lower_bound(t.ranges.begin(), t.ranges.end(), first,
+        [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
+    for (; it != t.ranges.end() && it->first < last; ++it) {
+      auto r = it->writer;
+      refs.push_back(r);
+      if (t.source && transfers_.contains(r))
+        pending.push_back({std::max(first, it->first), std::min(last, it->last), r});
+    }
+  }
+  for (auto& [ref, selected] : walk.selected) {
+    std::unordered_set<Ref> keep(selected.begin(), selected.end());
+    selected.clear();
+    for (auto r : deps(nodes_[ref]))
+      if (keep.erase(r)) selected.push_back(r);
+  }
+  return !walk.selected.empty();
+}
+
 inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fold) const {
   Ref root = sink ? find(sink) : returns_.empty() ? 0 : returns_.back();
   if (!sink && !root && trace_.window) root = Ref(size());
   require(root, "choose the index of an op or native event in the selected window");
-  Walk walk{{}, root, fold, {}};
+  Walk walk{{}, root, fold, {}, {}};
   auto& flags = walk.flags;
   flags.resize(nodes_.size());
   for (auto id : inputs) {
@@ -31,15 +86,33 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
     if (std::all_of(d.begin(), d.end(), [&](Ref ref) { return flags[ref] & Walk::Constant; }))
       flags[i] = Walk::Constant;
   }
-  Refs stack{root};
-  while (!stack.empty()) {
-    auto ref = stack.back();
-    stack.pop_back();
-    if (flags[ref] & Walk::Seen) continue;
-    flags[ref] |= Walk::Seen;
-    if ((flags[ref] & Walk::Input) || (fold && (flags[ref] & Walk::Constant))) continue;
-    auto d = fold && charRun(walk, ref) ? Edges(walk.runs.at(ref).refs) : deps(nodes_[ref]);
-    stack.insert(stack.end(), d.begin(), d.end());
+  Refs loads;
+  auto visit = [&](bool project) {
+    Refs stack{root};
+    while (!stack.empty()) {
+      auto ref = stack.back();
+      stack.pop_back();
+      if (flags[ref] & Walk::Seen) continue;
+      flags[ref] |= Walk::Seen;
+      if ((flags[ref] & Walk::Input) || (fold && (flags[ref] & Walk::Constant))) continue;
+      auto d = deps(nodes_[ref]);
+      if (fold && (project ? walk.runs.contains(ref) : charRun(walk, ref))) {
+        auto& run = walk.runs.at(ref);
+        d = run.refs;
+        if (!project) loads.insert(loads.end(), run.reads.begin(), run.reads.end());
+      } else if (project) {
+        if (auto it = walk.selected.find(ref); it != walk.selected.end()) d = it->second;
+      } else if (!transfers_.empty()) {
+        auto it = accesses_.find(ref);
+        if (it != accesses_.end() && it->second.kind == "read") loads.push_back(ref);
+      }
+      stack.insert(stack.end(), d.begin(), d.end());
+    }
+  };
+  visit(false);
+  if (!loads.empty() && selectBytes(walk, loads)) {
+    for (auto& flag : flags) flag &= ~Walk::Seen;
+    visit(true);
   }
   return walk;
 }
@@ -86,7 +159,12 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
       .raw(",\"op\":").str(name).raw(",\"inputs\":[");
   if (!input && !collapse) {
     bool comma = false;
-    for (auto dep : run ? Edges(run->refs) : deps(n)) {
+    auto edges = run ? Edges(run->refs) : deps(n);
+    if (walk) {
+      auto it = walk->selected.find(ref);
+      if (it != walk->selected.end()) edges = it->second;
+    }
+    for (auto dep : edges) {
       j.comma(comma).num(nodes_[dep].index);
       comma = true;
     }

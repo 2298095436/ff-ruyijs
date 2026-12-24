@@ -42,19 +42,42 @@ class Storage {
     if (before != ref) writers_.emplace(start, ref);
     if (old != ref) writers_.emplace(end, old);
   }
-  bool read(uint64_t start, uint64_t count, std::vector<uint32_t>& refs) const {
+  template<class Visit>
+  bool ranges(uint64_t start, uint64_t count, Visit visit) const {
     if (!count) return true;
     auto it = writers_.upper_bound(start);
     uint32_t ref = it == writers_.begin() ? 0 : std::prev(it)->second;
     bool known = true;
+    uint64_t at = start;
     do {
+      auto end = it == writers_.end() ? start + count : std::min(it->first, start + count);
       if (!ref) known = false;
-      else if (refs.empty() || refs.back() != ref) refs.push_back(ref);
+      else visit(at, end, ref);
       if (it == writers_.end() || it->first >= start + count) break;
+      at = end;
       ref = (it++)->second;
     } while (true);
     return known;
   }
+  bool read(uint64_t start, uint64_t count, std::vector<uint32_t>& refs) const {
+    return ranges(start, count, [&](uint64_t, uint64_t, uint32_t ref) {
+      if (refs.empty() || refs.back() != ref) refs.push_back(ref);
+    });
+  }
+};
+
+struct ByteSource {
+  uint64_t first, last;
+  uint32_t writer;
+};
+
+// Save the source writers at the instant of a bulk operation. Later reads
+// can select a subrange without consulting the mutated live backing store.
+struct Transfer {
+  size_t context = 0;
+  uint64_t source = 0, offset = 0;
+  unsigned fromWidth = 1, toWidth = 1;
+  std::vector<ByteSource> ranges;
 };
 
 struct Memory {

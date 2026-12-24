@@ -270,7 +270,7 @@ struct CharRun {
   uint32_t count = 0;
   uint64_t start = 0;
   Access range{};
-  Refs refs;
+  Refs refs, reads;
 };
 
 struct Walk {
@@ -279,6 +279,7 @@ struct Walk {
   Ref root = 0;
   bool fold = false;
   std::unordered_map<Ref, CharRun> runs;
+  std::unordered_map<Ref, Refs> selected;
 };
 
 class Graph : public All {
@@ -290,6 +291,9 @@ class Graph : public All {
   Data outputs_;
   std::unordered_map<Ref, string_view> summaries_;
   std::unordered_map<Ref, Access> accesses_;
+  std::unordered_map<Ref, Transfer> transfers_;
+  std::map<std::pair<uint32_t, uint64_t>, Ref> allocations_;
+  std::unordered_map<Ref, std::vector<ByteSource>> reads_;
   std::map<std::pair<uint32_t, uint64_t>, uint64_t> buffers_;
 
   void access(Ref ref, string_view kind, uint64_t object, const View& view,
@@ -369,6 +373,15 @@ class Graph : public All {
   bool array(const Event&, Flow&, Boundary&);
   bool binary(const Event&, Flow&, Boundary&);
   bool charRun(Walk&, Ref) const;
+  bool selectBytes(Walk&, const Refs&) const;
+  bool readBytes(Flow& flow, Ref node, const View& v, uint64_t start, uint64_t count,
+                 Refs& inputs) {
+    return flow.memory.stores[v.store].ranges(v.offset + start, count,
+        [&](uint64_t first, uint64_t last, Ref writer) {
+          inputs.push_back(writer);
+          if (transfers_.contains(writer)) reads_[node].push_back({first, last, writer});
+        });
+  }
   void schedule(const Event&, Flow&);
   void summarized(Boundary&, string_view, Edges, Unknown = Unknown::None);
   void enter(const Event&, Flow&);

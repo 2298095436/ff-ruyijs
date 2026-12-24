@@ -219,7 +219,7 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     if (v && i != unknownLength && i < v->length() && v->covers(i * v->width, v->width) &&
         elementWidth(className(e.inputs))) {
       auto start = i * v->width;
-      bool known = flow.memory.stores[v->store].read(v->offset + start, v->width, inputs);
+      bool known = readBytes(flow, Ref(nodes_.size()), *v, start, v->width, inputs);
       access(Ref(nodes_.size()), "read", key.object, *v, start, v->width);
       if (!known && unknown == Unknown::None) unknown = Unknown::NativeGap;
     } else {

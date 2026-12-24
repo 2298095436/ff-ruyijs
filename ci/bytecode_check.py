@@ -455,6 +455,19 @@ class BytecodeTests(unittest.TestCase):
             ("x[0]=a;x[1]=b;x.copyWithin(0,1,2);return x[0]", [1]),
             ("x[0]=a;x[7]=b;x.reverse();return x[0]", [0, 1]),
             ("let z=new Uint8Array(8);z[7]=a;x[7]=b;return new Uint8Array(z.subarray(0,2).buffer)[7]", [0]),
+            ("return new Uint8Array([a,b])[0]", [0]),
+            ("let z=new Uint8Array([a,b]);z[1]=a;return z[1]", [0]),
+            ("x.set([a,b],1);return x[2]", [1]),
+            ("x.set([a,b]);return x[0]+x[1]", [0, 1]),
+            ("x[0]=a;x[1]=b;return new Uint8Array(x)[1]", [1]),
+            ("x[0]=a;x[1]=b;return new Uint8Array(x).subarray(1)[0]", [1]),
+            ("x[0]=a;x[1]=b;let z=x.slice();x[1]=a;return z[1]", [1]),
+            ("x[0]=a;x[1]=b;return new Uint32Array(x)[0]", [0]),
+            ("x[0]=a;x[1]=b;return new Uint32Array(y)[0]", [0, 1]),
+            ("x.set(new Uint16Array([a,b]));return x[1]", [1]),
+            ("x.set([a,b]);x.copyWithin(1,0,2);return x[2]", [1]),
+            ("x.set([a,b]);x[0]=b;return y[0]", [1]),
+            ("x.set([a,b]);return new DataView(buf).getUint8(2)", [0]),
         )
         for i, (body, sources) in enumerate(cases):
             path = self.directory / f"alias-{i}"
