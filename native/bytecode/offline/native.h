@@ -107,7 +107,7 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   }
   auto& length = borrowed ? fields.arrayLikeLength : fields.length;
   auto lengthName = string("l\0e\0n\0g\0t\0h\0", 12);
-  auto lengthWriter = borrowed ? fields.get(lengthName) : 0;
+  auto lengthWriter = borrowed ? fields.get(lengthName) : fields.lengthSource;
   if (call.is("join")) {
     Observations elements;
     bool known = collect(flow, call.node, elements, id, true);
@@ -187,8 +187,10 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
       }
       tail.copyRange(fields, 0, UINT32_MAX, first + added);
       fields.length = end;
+      fields.lengthSource = call.node;
     }
     Refs refs{call.thisArg};
+    if (lengthWriter) refs.push_back(lengthWriter);
     refs.insert(refs.end(), call.args.begin(), call.args.begin() + std::min<size_t>(2, call.argc));
     summarized(call, splice ? "Array.splice" : "Array.slice", refs);
     return true;
@@ -297,9 +299,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       return false;
     }
     if (lengthKey(key.key)) {
-      if (type == "Array") fields.truncate(arrayLength(call.argument(3)));
-      else fields.arrayLikeLength = arrayLength(call.argument(3));
-    }
+      if (type == "Array") {
+        fields.truncate(arrayLength(call.argument(3)));
+        fields.lengthSource = call.node;
+      } else fields.arrayLikeLength = arrayLength(call.argument(3));
+    } else if (type == "Array") fields.grow(indexKey(key.key), call.args[1]);
     fields.put(key.key, call.node, identity(call.argument(3)), call.args[1]);
     if (!writable) flow.detachArgument(fields, key.key);
     fields.enumerable(key.key, enumerable);
@@ -396,7 +400,10 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
           if (view->covers(i * view->width, view->width))
             elements[i] = writer;
         } else {
-          if (lengthKey(key)) setLength = true;
+          if (lengthKey(key)) {
+            setLength = true;
+            if (className(dest) == "Array") target.lengthSource = writer;
+          } else if (className(dest) == "Array") target.grow(i, it->second.keySource(key));
           target.put(key, writer, child, it->second.keySource(key));
           if (auto range = it->second.argument(key)) target.argument(key, *range);
         }

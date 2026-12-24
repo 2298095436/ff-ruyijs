@@ -343,6 +343,13 @@ class BytecodeTests(unittest.TestCase):
             ("return Object.values({x:a,2:b})[0]", 42, [1]),
             ("return Object.values({x:a,2:b}).slice(1).join()", "42", [0]),
             ("let v=[a,,b];v.length=3;return Object.keys(v).join()", "0,2", []),
+            ("return Object.values([,a,b])[0]", 42, [0]),
+            ("return Object.values([void 0,a,b])[1]", 42, [0]),
+            ("return Object.values([a,,b])[1]", 42, [1]),
+            ("return Object.values([...[], ,a,b])[0]", 42, [0]),
+            ("let v=[a,,];v.pop();return v.pop()", 42, [0]),
+            ("let v=[a,,];v.push(b);return v.join('!')", "42!!42", [0,1]),
+            ("function pick(x,y){return y}return pick.apply(null,[,b])", 42, [1]),
             ("let o={y:b};Object.defineProperty(o,'x',{value:a});return Object.values(o).pop()",
              42, [1]),
             ("return JSON.stringify(Object.values({...{z:{x:a},a:b}}).shift())", '{"x":42}', [0]),
@@ -429,6 +436,29 @@ class BytecodeTests(unittest.TestCase):
             graph = Analysis(Trace(path))
             args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
+    def test_array_length_sources(self):
+        cases = (
+            ("let v=[a,b];v.pop();return v.length", 1, []),
+            ("let v=[];v.push(a,b);v.shift();v.unshift(a);return v.length", 2, []),
+            ("let v=[a,b];v.length=a;v.push(b);return v['length']", 42, [0]),
+            ("let v=[];v.length=a;v[b]=a;return v.length", 43, [1]),
+            ("let v=[];v.length=a;v[2]=b;return v.length", 41, [0]),
+            ("let v=[a,b];v.splice(1,1);return v.length", 1, []),
+            ("let v=[];v.length=b;v.splice(0,a);return v.length", 1, [0,1]),
+            ("let v=[];Object.defineProperty(v,'length',{value:b});v.pop();return v.length", 41, [1]),
+            ("let v=[];Object.assign(v,{length:b});v.push(a);return v.length", 43, [1]),
+            ("let v=[];Object.assign(v,{length:a});Object.assign(v,{[b]:a});return v.length", 43, [1]),
+        )
+        for i, (body, expected, positions) in enumerate(cases):
+            path = self.directory / f"array-length-{i}"
+            with self.subTest(body=body), self.record(path, OBJECT_IDS=1) as ctx:
+                self.assertEqual(ctx.eval("function f(a,b){" + body + "} f(41,42)", filename=ROOT), expected)
+            g = Analysis(Trace(path))
+            args = [n.index for n in g.nodes.values() if n.op == "Int8"][:2]
+            read = [n for n in g.nodes.values() if n.summary == "Array.length"][-1]
+            self.assertFalse(read.opaque, body)
+            self.assertEqual(g.taint(sources=args)["reached"], [args[i] for i in positions], body)
 
     def test_incomplete_property_list(self):
         with self.record(OBJECT_IDS=1) as ctx:

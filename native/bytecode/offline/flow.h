@@ -149,6 +149,25 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
     switch (mutation.kind) {
       case Mutation::Global: flow.globals[field.key] = f.last; break;
       case Mutation::Binding: flow.bindings[{field.object, mutation.slot}] = f.last; break;
+      case Mutation::LengthRead: {
+        auto& fields = flow.properties.at(field.object);
+        auto& node = nodes_[f.last];
+        if (fields.length != unknownLength && fields.length == natural(e.inputs)) {
+          summaries_[f.last] = "Array.length";
+          if (node.unknown == Unknown::Heap && fields.own) node.unknown = Unknown::None;
+          auto source = fields.lengthSource;
+          if (available(source)) extend(f.last, Edges(&source, 1));
+          else if (source == outside) node.unknown = Unknown::WindowInput;
+        }
+        break;
+      }
+      case Mutation::Hole: {
+        // A trailing elision extends the array without defining an own key.
+        auto& fields = flow.properties[field.object];
+        auto index = indexKey(field.key);
+        fields.grow(index, mutation.keySource);
+        break;
+      }
       case Mutation::Getter: {
         auto& fields = flow.properties[field.object];
         if (field.truncatedLength) fields.own = false;
@@ -176,10 +195,13 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
         if (!fields.writable(field.key) && !op.starts_with("Init")) break;
         bool hiddenLength = false;
         if (lengthKey(field.key)) {
-          if (fields.length != unknownLength) fields.truncate(mutation.length);
-          else fields.arrayLikeLength = mutation.length;
+          if (fields.length != unknownLength) {
+            fields.truncate(mutation.length);
+            fields.lengthSource = f.last;
+          } else fields.arrayLikeLength = mutation.length;
           hiddenLength = fields.argumentsLength && !fields.get(field.key);
-        }
+        } else if (fields.length != unknownLength)
+          fields.grow(indexKey(field.key), mutation.keySource);
         fields.put(field.key, f.last, mutation.child, mutation.keySource);
         if (hiddenLength || op == "InitHiddenProp" || op == "InitHiddenElem")
           fields.enumerable(field.key, false);
@@ -320,7 +342,11 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     } else {
       auto it = flow.properties.find(key.object);
       auto producer = it == flow.properties.end() || key.truncatedLength ? 0 : it->second.get(key.key);
-      if (auto a = producer ? it->second.argument(key.key) : nullptr) {
+      if (it != flow.properties.end() && className(e.inputs) == "Array" &&
+          !key.truncatedLength && lengthKey(key.key)) {
+        mutation = {Mutation::LengthRead, std::move(key), 0};
+        if (unknown == Unknown::None) unknown = Unknown::Heap;
+      } else if (auto a = producer ? it->second.argument(key.key) : nullptr) {
         if (!argumentBytes(Ref(nodes_.size()), *a->bytes, a->offset, 1, inputs))
           unknown = Unknown::NativeGap;
       } else {
@@ -394,6 +420,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         Cursor cur(e.inputs);
         Bytes last;
         while (cur.left()) last = value(cur);
+        if ((op == "InitElemArray" || op == "InitElemInc") && tagged(last, Tag::Magic))
+          mutation.kind = Mutation::Hole;
         mutation.child = identity(last);
         mutation.length = !mutation.field.truncatedLength && lengthKey(mutation.field.key)
                               ? arrayLength(last) : unknownLength;

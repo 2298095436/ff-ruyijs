@@ -163,6 +163,14 @@ class Fields {
   bool argumentsLength = false;
   uint64_t length = unknownLength;
   uint64_t arrayLikeLength = unknownLength;
+  // The value returned by pop and the values passed to push do not
+  // determine length. Carry the size operands separately from the items.
+  Ref lengthSource = 0;
+  void grow(uint64_t index, Ref keySource) {
+    if (length == unknownLength || index == unknownLength || index < length) return;
+    length = index + 1;
+    lengthSource = keySource;
+  }
   void missing(uint32_t i, Unknown reason) {
     missing_[i] = reason;
     if (length != unknownLength) length = std::max(length, uint64_t(i) + 1);
@@ -315,6 +323,7 @@ class Fields {
   void shift(int64_t offset, bool reverse = false) {
     Fields after;
     after.partial = std::move(partial);
+    after.lengthSource = lengthSource;
     after.own = own;
     after.hasAccessors = hasAccessors;
     if (length != unknownLength) after.length = length + offset;
@@ -388,7 +397,7 @@ struct Boundary {
 };
 
 struct Mutation {
-  enum { None, Global, Binding, Write, Delete, Getter } kind = None;
+  enum { None, Global, Binding, Write, Delete, Getter, Hole, LengthRead } kind = None;
   Field field;
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
