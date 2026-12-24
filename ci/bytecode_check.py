@@ -337,6 +337,16 @@ class BytecodeTests(unittest.TestCase):
             ("return JSON.stringify({x:a,y:{x:a,z:b}},['y','z'])", '{"y":{"z":42}}', [1]),
             ("return JSON.stringify([{x:a,y:b}],['y'])", '[{"y":42}]', [1]),
             ("return JSON.stringify({x:a,y:b},[])", '{}', []),
+            ("return Object.keys({x:a,y:b}).join()", "x,y", []),
+            ("let o={[a]:b};o[a]=b;return Object.keys(o).pop()", "42", [0]),
+            ("let o={x:a,y:b};delete o.x;o.x=a;return Object.values(o).pop()", 42, [0]),
+            ("return Object.values({x:a,2:b})[0]", 42, [1]),
+            ("return Object.values({x:a,2:b}).slice(1).join()", "42", [0]),
+            ("let v=[a,,b];v.length=3;return Object.keys(v).join()", "0,2", []),
+            ("let o={y:b};Object.defineProperty(o,'x',{value:a});return Object.values(o).pop()",
+             42, [1]),
+            ("return JSON.stringify(Object.values({...{z:{x:a},a:b}}).shift())", '{"x":42}', [0]),
+            ("function f(x,y){return y}return f.apply(null,Object.values({x:a,y:b}))", 42, [1]),
             ("let o={x:a};Object.defineProperty(o,'y',{value:b});return JSON.stringify(o,['y'])",
              '{"y":42}', [1]),
             ("return JSON.stringify(new Uint8Array([a,b]),[1])", '{"1":42}', [1]),
@@ -692,7 +702,9 @@ class BytecodeTests(unittest.TestCase):
                 """, filename=ROOT), expected)
             graph = Analysis(Trace(path))
             nodes = list(graph.nodes.values())
-            values = {r.values[0]:r.index for r in nodes if r.op == "Int8"}
+            values = {r.values[0]:r.index for r in nodes
+                      if r.op == "Int8" and 41 <= r.values[0] <= 46}
+            self.assertEqual(len(values), 6)
             self.assertEqual(graph.taint(sources=values.values())["reached"], [values[expected]])
             call, = [r for r in nodes if r.summary == "Function.apply"]
             self.assertEqual(len(call.deps), 1)

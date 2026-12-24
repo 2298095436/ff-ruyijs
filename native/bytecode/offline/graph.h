@@ -124,6 +124,7 @@ class Fields {
   struct Attributes {
     bool enumerable = true, writable = true;
     bool mapped = false;
+    Ref keySource = 0;
   };
   std::vector<Attributes> attributes_;
   std::unordered_map<size_t, ArgumentRange> arguments_;
@@ -158,6 +159,7 @@ class Fields {
   };
   std::vector<Partial> partial;
   bool own = false;
+  bool hasAccessors = false;
   bool argumentsLength = false;
   uint64_t length = unknownLength;
   uint64_t arrayLikeLength = unknownLength;
@@ -174,14 +176,14 @@ class Fields {
   void clearMissing(const string& key) {
     if (!missing_.empty()) missing_.erase(indexKey(key));
   }
-  void put(const string& key, Ref ref, uint64_t child = 0) {
+  void put(const string& key, Ref ref, uint64_t child = 0, Ref keySource = 0) {
     forgetGetter(key);
     clearMissing(key);
     auto [it, added] = positions_.try_emplace(key, writers_.size());
     if (added) {
       writers_.push_back(ref);
       children_.push_back(child);
-      attributes_.emplace_back();
+      attributes_.emplace_back().keySource = keySource;
     } else {
       writers_[it->second] = ref;
       children_[it->second] = child;
@@ -242,6 +244,7 @@ class Fields {
     positions_.erase(it);
   }
   void getter(const string& key) {
+    hasAccessors = true;
     erase(key);
     auto k = getterKey(key);
     if (!k && !lengthKey(key)) return;
@@ -257,6 +260,9 @@ class Fields {
     return it == positions_.end() ? 0 : writers_[it->second];
   }
   const Refs& writers() const { return writers_; }
+  Ref keySource(const string& key) const {
+    return attributes_[positions_.at(key)].keySource;
+  }
   uint64_t child(const string& key) const {
     auto it = positions_.find(key);
     return it == positions_.end() ? 0 : children_[it->second];
@@ -264,6 +270,20 @@ class Fields {
   template <class Visit>
   void each(Visit visit) const {
     for (auto& [key, i] : positions_) visit(key, writers_[i], children_[i]);
+  }
+  // Own enumerable string keys start with integer indices in numeric
+  // order. For all other keys the original insertion position survives
+  // an overwrite but changes after a deletion and reinsertion.
+  template <class Visit>
+  void ordered(Visit visit) const {
+    struct Entry { uint64_t index; size_t position; const string* key; };
+    std::vector<Entry> entries;
+    entries.reserve(positions_.size());
+    for (auto& [key, i] : positions_) entries.push_back({indexKey(key), i, &key});
+    std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) {
+      return a.index != b.index ? a.index < b.index : a.position < b.position;
+    });
+    for (auto& e : entries) visit(*e.key, writers_[e.position], children_[e.position]);
   }
   void truncate(uint64_t n) {
     if (!getters_.empty() && n < UINT32_MAX)
@@ -296,16 +316,17 @@ class Fields {
     Fields after;
     after.partial = std::move(partial);
     after.own = own;
+    after.hasAccessors = hasAccessors;
     if (length != unknownLength) after.length = length + offset;
     for (auto [i, reason] : missing_) {
       if (int64_t(i) + offset < 0) continue;
       after.missing(reverse ? length - 1 - i : i + offset, reason);
     }
-    each([&](auto& key, Ref ref, uint64_t child) {
+    ordered([&](auto& key, Ref ref, uint64_t child) {
       auto i = indexKey(key);
       if (i != unknownLength && int64_t(i) + offset < 0) return;
       auto dest = i == unknownLength ? key : numericKey(reverse ? length - 1 - i : i + offset);
-      after.put(dest, ref, child);
+      after.put(dest, ref, child, keySource(key));
       if (!enumerable(key)) after.enumerable(dest, false);
       if (!writable(key)) after.writable(dest, false);
       if (auto a = argument(key)) after.argument(dest, *a);
@@ -372,6 +393,7 @@ struct Mutation {
   uint32_t slot = 0;
   uint64_t child = 0, length = unknownLength;
   bool indexedView = false;
+  Ref keySource = 0;
 };
 
 struct Activation {

@@ -300,7 +300,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       if (type == "Array") fields.truncate(arrayLength(call.argument(3)));
       else fields.arrayLikeLength = arrayLength(call.argument(3));
     }
-    fields.put(key.key, call.node, identity(call.argument(3)));
+    fields.put(key.key, call.node, identity(call.argument(3)), call.args[1]);
     if (!writable) flow.detachArgument(fields, key.key);
     fields.enumerable(key.key, enumerable);
     fields.writable(key.key, writable);
@@ -311,6 +311,35 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   auto targetId = identity(dest);
   if (call.is("ToObject") && call.argc == 1 && targetId && identity(e.inputs) == targetId) {
     summarized(call, "ToObject", call.args);
+    return true;
+  }
+  if (targetId && (call.is("keys") || call.is("values")) && identity(e.inputs) &&
+      className(e.inputs) == "Array" && oneOf(className(dest), {"Object", "Array", "Arguments"}) &&
+      (className(call.receiver) == "Function" || tagged(call.receiver, Tag::Null) ||
+       tagged(call.receiver, Tag::Undefined))) {
+    auto it = flow.properties.find(targetId);
+    if (it == flow.properties.end()) return false;
+    auto& fields = it->second;
+    if (!fields.own || fields.hasAccessors || !fields.partial.empty() || !fields.missing().empty())
+      return false;
+    bool keys = call.is("keys");
+    Fields result;
+    result.own = true;
+    result.length = 0;
+    fields.ordered([&](const string& key, Ref writer, uint64_t child) {
+      if (!fields.enumerable(key) || (className(dest) == "Array" && lengthKey(key))) return;
+      auto slot = numericKey(result.length);
+      if (keys) {
+        auto source = fields.keySource(key);
+        if (source == outside) result.missing(result.length, Unknown::WindowInput);
+        else result.put(slot, source ? source : call.node);
+      } else {
+        result.put(slot, writer, child);
+        if (auto range = fields.argument(key)) result.argument(slot, *range);
+      }
+    });
+    flow.properties[identity(e.inputs)] = std::move(result);
+    summarized(call, keys ? "Object.keys" : "Object.values", Edges(call.args).first(1));
     return true;
   }
   if (targetId && ((call.is("assign") && identity(e.inputs) == targetId &&
@@ -360,7 +389,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         refs.push_back(p.writer);
       }
       bool setLength = false;
-      it->second.each([&](const string& key, Ref writer, uint64_t child) {
+      it->second.ordered([&](const string& key, Ref writer, uint64_t child) {
         if (!it->second.enumerable(key) || (excluded && excluded->get(key)) ||
             (className(src) == "Array" && lengthKey(key))) return;
         if (auto i = indexKey(key); view && i != unknownLength) {
@@ -368,7 +397,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
             elements[i] = writer;
         } else {
           if (lengthKey(key)) setLength = true;
-          target.put(key, writer, child);
+          target.put(key, writer, child, it->second.keySource(key));
           if (auto range = it->second.argument(key)) target.argument(key, *range);
         }
         refs.push_back(writer);

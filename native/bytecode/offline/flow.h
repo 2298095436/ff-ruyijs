@@ -180,7 +180,7 @@ inline void Graph::commit(const Event& e, Flow& flow, Activation& f) {
           else fields.arrayLikeLength = mutation.length;
           hiddenLength = fields.argumentsLength && !fields.get(field.key);
         }
-        fields.put(field.key, f.last, mutation.child);
+        fields.put(field.key, f.last, mutation.child, mutation.keySource);
         if (hiddenLength || op == "InitHiddenProp" || op == "InitHiddenElem")
           fields.enumerable(field.key, false);
         break;
@@ -389,6 +389,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
                   std::move(field), 0};
       if (op.ends_with("Getter")) mutation.kind = Mutation::Getter;
       if (mutation.kind == Mutation::Write) {
+        if (op.find("Elem") != string::npos && inputs.size() >= 3)
+          mutation.keySource = inputs[1];
         Cursor cur(e.inputs);
         Bytes last;
         while (cur.left()) last = value(cur);
