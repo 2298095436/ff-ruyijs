@@ -21,6 +21,8 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
       auto d = deps(nodes_[writer]);
       size_t n = std::min(d.size(), transfers_.at(writer).context);
       it->second.assign(d.begin(), d.begin()+n);
+      if (auto base = transferBase_.find(writer); base != transferBase_.end())
+        walk.gaps.emplace(writer, base->second);
     }
     return it->second;
   };
@@ -59,6 +61,11 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
       auto it = std::lower_bound(t.ranges.begin(), t.ranges.end(), first,
           [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
       for (; it != t.ranges.end() && it->first < last; ++it) {
+        if (!available(it->writer)) {
+          auto& gap = walk.gaps.at(writer);
+          gap = withGap(gap, it->writer == outside ? Unknown::WindowInput : Unknown::NativeGap);
+          continue;
+        }
         if (args != arraySources_.end() && args->second.contains(it->first)) {
           auto& arg = args->second.at(it->first);
           allocation(nodes_[writer].stream, arg.bytes->view.store);
@@ -88,7 +95,7 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
   Ref root = sink ? find(sink) : returns_.empty() ? 0 : returns_.back();
   if (!sink && !root && trace_.window) root = Ref(size());
   require(root, "choose the index of an op or native event in the selected window");
-  Walk walk{{}, root, fold, {}, {}};
+  Walk walk{{}, root, fold, {}, {}, {}};
   auto& flags = walk.flags;
   flags.resize(nodes_.size());
   for (auto id : inputs) {
@@ -142,7 +149,10 @@ inline Walk Graph::walk(uint64_t sink, std::span<const uint64_t> inputs, bool fo
     loads.clear();
     visit(true);
     if (loads.size() >= previous) break;
-    if (!loads.empty()) walk.selected.clear();
+    if (!loads.empty()) {
+      walk.selected.clear();
+      walk.gaps.clear();
+    }
   }
   return walk;
 }
@@ -161,7 +171,7 @@ inline string Graph::taint(const Walk& walk) const {
     j.raw("]");
   };
   list(",\"reached\":[", [&](Ref i) { return walk.flags[i] & Walk::Input; });
-  list(",\"unknown\":[", [&](Ref i) { return nodes_[i].unknown != Unknown::None; });
+  list(",\"unknown\":[", [&](Ref i) { return walk.reason(i, nodes_[i].unknown) != Unknown::None; });
   list(",\"dependencies\":[", [](Ref) { return true; });
   j.raw("}");
   return std::move(j.data);
@@ -224,7 +234,8 @@ inline string Graph::ir(Ref ref, const Walk* walk) const {
       j.raw(",\"buffer\":").num(b->second);
     j.raw("}");
   }
-  if (n.unknown != Unknown::None) j.raw(",\"unknown\":").str(reasons[unsigned(n.unknown)]);
+  auto reason = walk ? walk->reason(ref, n.unknown) : n.unknown;
+  if (reason != Unknown::None) j.raw(",\"unknown\":").str(reasons[unsigned(reason)]);
   j.raw("}");
   return std::move(j.data);
 }

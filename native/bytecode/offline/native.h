@@ -62,8 +62,7 @@ inline void Graph::summarized(Boundary& call, string_view name, Edges refs, Unkn
   node.first = uint32_t(edges_.size());
   for (auto ref : refs) {
     if (available(ref)) edges_.push_back(ref);
-    else if (node.unknown != Unknown::WindowInput)
-      node.unknown = ref == outside ? Unknown::WindowInput : Unknown::NativeGap;
+    else node.unknown = withGap(node.unknown, ref == outside ? Unknown::WindowInput : Unknown::NativeGap);
   }
   node.count = uint32_t(edges_.size() - node.first);
 }
@@ -277,10 +276,21 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       if (identity(src) == targetId || tagged(src, Tag::Null) || tagged(src, Tag::Undefined))
         continue;
       auto it = flow.properties.find(identity(src));
-      if (!oneOf(className(src), {"Object", "Array"}) || it == flow.properties.end() ||
+      if (!oneOf(className(src), {"Object", "Array", "Arguments"}) || it == flow.properties.end() ||
           !it->second.own) {
         target = {};
         if (view) possibleWrite(flow, call, targetId);
+        return false;
+      }
+      if (!view) {
+        for (auto [index, reason] : it->second.missing()) {
+          auto key = numericKey(index);
+          if (excluded && excluded->get(key)) continue;
+          target.erase(key);
+          target.missing(index, reason);
+        }
+      } else if (!it->second.missing().empty()) {
+        possibleWrite(flow, call, targetId);
         return false;
       }
       for (auto& p : it->second.partial) {

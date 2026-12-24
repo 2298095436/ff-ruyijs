@@ -70,6 +70,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
   auto ref = call.node;
   auto view = memory.find(receiver);
   auto source = memory.find(src);
+  Unknown elementGap = Unknown::None;
   Refs refs;
   if (call.positional) {
     if (!call.constructing && (view || owner == "DataView")) refs.push_back(call.thisArg);
@@ -81,6 +82,11 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
       refs.insert(refs.end(), d.begin(), d.end());
     }
     summarized(call, name, refs, known ? Unknown::None : Unknown::NativeGap);
+    if (elementGap != Unknown::None) {
+      auto& reason = nodes_[ref].unknown;
+      transferBase_[ref] = reason;
+      reason = withGap(reason, elementGap);
+    }
     return true;
   };
   auto read = [&](const View& from, uint64_t offset, uint64_t size) {
@@ -113,6 +119,11 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     copy.context = std::count_if(refs.begin(), refs.end(), available);
     copy.toWidth = targetWidth;
     bool known = fields.own;
+    for (auto [i, gap] : fields.missing()) {
+      if (i >= fields.length) continue;
+      elementGap = withGap(elementGap, gap);
+      copy.ranges.push_back({i, uint64_t(i) + 1, gap == Unknown::WindowInput ? outside : 0});
+    }
     fields.each([&](auto& key, Ref writer, uint64_t) {
       auto i = indexKey(key);
       if (i >= fields.length) return;
@@ -123,6 +134,7 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
               [](auto& a, auto& b) { return a.first < b.first; });
     auto it = arraySources_.find(ref);
     for (auto& range : copy.ranges) {
+      if (!available(range.writer)) continue;
       if (it != arraySources_.end() && it->second.contains(range.first)) {
         auto& arg = it->second.at(range.first);
         if (!arg.bytes->read(arg.offset, 1, [&](uint64_t, uint64_t, Ref r) {

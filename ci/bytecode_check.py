@@ -732,6 +732,44 @@ class BytecodeTests(unittest.TestCase):
                     self.assertEqual(part.nodes[read.index].opaque, "window input", code)
                     self.assertTrue(all(d >= start for d in part.nodes[read.index].deps))
 
+    def test_projected_argument_gaps(self):
+        expressions = (
+            "new Uint8Array(r)[i]",
+            "new Uint16Array(r).slice()[i]",
+            "(()=>{let a=new Uint8Array(3);a.set(r,1);return a[1+i]})()",
+            "({...r})[i]",
+            "JSON.stringify({...r},[i])",
+            "JSON.stringify(arguments,[i])",
+            "r.slice(i,i+1).join()",
+            "r.slice().reverse()[1-i]",
+            "Array.of.apply(null,r)[i]",
+        )
+        for k, expr in enumerate(expressions):
+            path = self.directory / f"project-{k}"
+            with self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""function f(...r) {
+                    for (let i=0;i<2;++i) {
+                        globalThis.out = """ + expr + """;
+                    }
+                } f.call(null,41,42)""", filename=ROOT)
+            index = Index(path)
+            index.build()
+            g = Analysis(Trace(path))
+            keep = next(n.index for n in g.nodes.values() if n.op == "Int8" and n.values == (42,))
+            sinks = [n.index for n in g.nodes.values() if n.op == "SetProp" and n.operand == "out"]
+            self.assertEqual(len(sinks), 2)
+            dest = self.directory / f"project-{k}.rbw"
+            index.extract(dest, first=keep)
+            for trace in (index.trace(first=keep), Trace(dest)):
+                part = Analysis(trace)
+                for i, sink in enumerate(sinks):
+                    rows = list(part.slice(sink))
+                    gaps = [r['id'] for r in rows if r.get('unknown') == "window input"]
+                    self.assertEqual(bool(gaps), i == 0, (expr, i, rows))
+                    self.assertEqual([r["id"] for r in rows if r.get("unknown")],
+                                     part.taint(sink)["unknown"])
+                    self.assertEqual(keep in part.backwards(sink), i == 1, (expr, i))
+
     def test_missing_and_retained_container_slots(self):
         with self.record(OBJECT_IDS=1) as ctx:
             ctx.eval("""

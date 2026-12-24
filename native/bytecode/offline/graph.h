@@ -22,6 +22,9 @@ enum class Unknown : uint8_t {
   Environment, Observed, Heap, Other, Native, NativeException, Exception,
   WindowInput, WindowResult, NativeGap
 };
+inline Unknown withGap(Unknown current, Unknown gap) {
+  return current == Unknown::None || gap == Unknown::WindowInput ? gap : current;
+}
 inline constexpr const char* reasons[] = {
     "", "stack input unavailable", "unmodeled_frame_input", "argument container",
     "spread arguments", "dynamic argument",
@@ -146,7 +149,10 @@ class Fields {
   bool argumentsLength = false;
   uint64_t length = unknownLength;
   uint64_t arrayLikeLength = unknownLength;
-  void missing(uint32_t i, Unknown reason) { missing_[i] = reason; }
+  void missing(uint32_t i, Unknown reason) {
+    missing_[i] = reason;
+    if (length != unknownLength) length = std::max(length, uint64_t(i) + 1);
+  }
   const auto& missing() const { return missing_; }
   Unknown missing(const string& key) const {
     if (missing_.empty()) return Unknown::None;
@@ -463,6 +469,11 @@ struct Walk {
   bool fold = false;
   std::unordered_map<Ref, CharRun> runs;
   std::unordered_map<Ref, Refs> selected;
+  std::unordered_map<Ref, Unknown> gaps;
+  Unknown reason(Ref ref, Unknown fallback) const {
+    auto it = gaps.find(ref);
+    return it == gaps.end() ? fallback : it->second;
+  }
 };
 
 class Graph : public All {
@@ -475,6 +486,9 @@ class Graph : public All {
   std::unordered_map<Ref, string_view> summaries_;
   std::unordered_map<Ref, Access> accesses_;
   std::unordered_map<Ref, Transfer> transfers_;
+  // Diagnostics unrelated to missing source elements, retained even if a
+  // query selects only the fully observed part of a bulk operation.
+  std::unordered_map<Ref, Unknown> transferBase_;
   // Array slots materialized by apply may each refer to different snapshots.
   std::unordered_map<Ref, std::map<uint64_t, ArgumentRange>> arraySources_;
   std::map<std::pair<uint32_t, uint64_t>, Ref> allocations_;
