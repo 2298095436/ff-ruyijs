@@ -10,6 +10,48 @@ inline bool arrayMethod(const Boundary& call) {
           call.is("join"));
 }
 
+// JSON.stringify uses a replacer array as a property list at every object
+// level. Recover the element value, not the result of the array initializer
+// (the latter is the array itself). Never filter on a truncated preview.
+inline void Graph::propertyList(const Flow& flow, uint64_t id, PropertyList& list,
+                                Observations& inputs) const {
+  auto it = flow.properties.find(id);
+  if (it == flow.properties.end()) {
+    list.complete = false;
+    return;
+  }
+  auto& fields = it->second;
+  size_t count = 0;
+  fields.each([&](const string& key, Ref ref, uint64_t) {
+    if (indexKey(key) >= fields.length) return;
+    ++count;
+    if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
+    auto& n = nodes_[ref];
+    auto d = deps(n);
+    auto value = valuesOf(n);
+    if (n.native) {
+      auto summary = summaries_.find(ref);
+      if (summary != summaries_.end() && summary->second == "Object.defineProperty" &&
+          d.size() == 4)
+        value = valuesOf(nodes_[d[3]]);
+      else if (summary != summaries_.end() && oneOf(summary->second, {"Array.push", "Array.unshift"}) &&
+               d.size() == 1)
+        value = valuesOf(nodes_[d[0]]);
+      else list.complete = false;
+    } else {
+      auto& s = trace_.streams.at(n.stream);
+      auto& op = s.dict[s.script(n.script).code[n.pc]].name;
+      if (oneOf(op, {"InitElemArray", "InitElem", "InitElemInc"}) && !d.empty())
+        value = valuesOf(nodes_[d.back()]);
+    }
+    auto field = keyOf(1, value);
+    if (field.object) list.names.insert(std::move(field.key));
+    else if (value.empty() || tagged(value, Tag::String) || tagged(value, Tag::Double) ||
+             tagged(value, Tag::Magic) || !className(value).empty()) list.complete = false;
+  });
+  if (!fields.own || count != fields.length) list.complete = false;
+}
+
 inline void Graph::summarized(Boundary& call, string_view name, Edges refs, Unknown gap) {
   auto& node = nodes_[call.node];
   summaries_[call.node] = name;
@@ -88,7 +130,12 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     return false;
   }
   if (call.calls.empty() && binary(e, flow, call)) return true;
-  if (!call.positional || !call.calls.empty()) return false;
+  if (!call.positional || !call.calls.empty()) {
+    if (call.copyProperties || call.is("assign")) {
+      if (auto id = identity(call.argument(0))) flow.properties[id] = {};
+    }
+    return false;
+  }
   if (call.is("DefineProperty") && call.argc == 6 && tagged(e.inputs, Tag::True)) {
     auto target = call.argument(0);
     auto type = className(target);
@@ -135,33 +182,46 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     summarized(call, "Object.defineProperty", Edges(call.args).first(4));
     return true;
   }
-  if (call.is("assign") && call.argc &&
-      (oneOf(className(e.inputs), {"Object", "Array"}) || elementWidth(className(e.inputs))) &&
-      identity(e.inputs) && identity(e.inputs) == identity(call.argument(0))) {
-    auto& target = flow.properties[identity(e.inputs)];
-    auto* view = flow.memory.find(identity(e.inputs));
+  auto dest = call.argument(0);
+  auto targetId = identity(dest);
+  if (targetId && ((call.is("assign") && identity(e.inputs) == targetId &&
+                    (oneOf(className(dest), {"Object", "Array"}) || elementWidth(className(dest)))) ||
+                   (call.copyProperties && className(dest) == "Object" &&
+                    tagged(e.inputs, Tag::Undefined)))) {
+    auto& target = flow.properties[targetId];
+    auto* view = flow.memory.find(targetId);
+    const Fields* excluded = nullptr;
+    if (call.copyProperties && call.argc == 3) {
+      auto it = flow.properties.find(identity(call.argument(2)));
+      if (it == flow.properties.end() || !it->second.own) {
+        target = {};
+        return false;
+      }
+      excluded = &it->second;
+    }
     std::map<uint64_t, Ref> elements;
     Cursor cur(call.actuals);
     value(cur);
     Refs refs = call.args;
-    while (cur.left()) {
+    for (size_t i = 1; i < (call.copyProperties ? 2u : call.argc); ++i) {
       auto src = value(cur);
-      if (identity(src) == identity(e.inputs)) continue;
+      if (identity(src) == targetId || tagged(src, Tag::Null) || tagged(src, Tag::Undefined))
+        continue;
       auto it = flow.properties.find(identity(src));
       if (!oneOf(className(src), {"Object", "Array"}) || it == flow.properties.end() ||
           !it->second.own) {
         target = {};
-        if (view) possibleWrite(flow, call, accesses_[call.node], identity(e.inputs));
+        if (view) possibleWrite(flow, call, accesses_[call.node], targetId);
         return false;
       }
       it->second.each([&](const string& key, Ref writer, uint64_t child) {
-        if (!it->second.enumerable(key) ||
+        if (!it->second.enumerable(key) || (excluded && excluded->get(key)) ||
             (className(src) == "Array" && lengthKey(key))) return;
         if (auto i = indexKey(key); view && i != unknownLength) {
           if (view->covers(i * view->width, view->width))
             elements[i] = writer;
         } else {
-          if (className(e.inputs) == "Array" && lengthKey(key)) target = {};
+          if (className(dest) == "Array" && lengthKey(key)) target = {};
           target.put(key, writer, child);
           if (auto range = it->second.argument(key)) target.argument(key, *range);
         }
@@ -180,11 +240,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       }
       // Sparse numeric keys do not imply a write to the holes.
       bool contiguous = elements.rbegin()->first + 1 - copy.offset == elements.size();
-      access(call.node, "native_write", identity(e.inputs), *view, copy.offset * view->width,
+      access(call.node, "native_write", targetId, *view, copy.offset * view->width,
              contiguous ? elements.size() * view->width : unknownLength);
     }
     std::sort(refs.begin() + call.args.size(), refs.end());
-    summarized(call, "Object.assign", refs);
+    summarized(call, call.copyProperties ? "CopyDataProperties" : "Object.assign", refs);
     return true;
   }
   if ((call.is("Array") || call.is("std_Array")) && identity(e.inputs) &&
@@ -239,11 +299,17 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
   if (call.is("stringify") && className(call.receiver) == "JSON" && call.argc) {
     auto first = call.argument(0);
     Observations data;
+    PropertyList list;
+    auto replacer = call.argument(1);
+    bool filtered = className(replacer) == "Array";
+    if (filtered) propertyList(flow, identity(replacer), list, data);
     bool known = className(first).empty() ||
-                 (identity(first) && collect(flow, call.node, data, identity(first), false));
-    Refs refs = call.args;
+                 (identity(first) && collect(flow, call.node, data, identity(first), false,
+                                             filtered ? &list : nullptr));
+    Refs refs(call.args.begin(), call.args.begin() + std::min<size_t>(3, call.args.size()));
+    std::sort(data.writes.begin(), data.writes.end());
     refs.insert(refs.end(), data.writes.begin(), data.writes.end());
-    if (call.argc > 1 && !className(call.argument(1)).empty()) known = false;
+    if (!list.complete || (!filtered && !className(replacer).empty())) known = false;
     summarized(call, "JSON.stringify", refs, known ? Unknown::None : Unknown::NativeGap);
     return true;
   }
@@ -388,6 +454,23 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.positional = true;
       call.thisArg = inputs[1];
       call.args.assign(inputs.begin() + 2, inputs.begin() + 2 + call.argc);
+      // The 28-unit CopyDataPropertiesUnfiltered name is longer than
+      // kPreview. Require the matching GetIntrinsic at the call site too.
+      if (op.name == "CallIgnoresRv" && available(inputs[0]) &&
+          tagged(call.receiver, Tag::Undefined) && (call.argc == 2 || call.argc == 3)) {
+        auto& callee = nodes_[inputs[0]];
+        if (!callee.native && callee.frame == n.frame &&
+            e.stream->dict[e.frame->entry->code[callee.pc]].name == "GetIntrinsic") {
+          auto atom = e.frame->entry->atom(callee.pc);
+          constexpr string_view name = "CopyDataPropertiesUnfiltered";
+          bool spread = call.argc == 2 && tagged(atom, Tag::String) &&
+                        load<uint32_t>(atom.data()+1) == name.size() && atom[5] == kPreview;
+          for (size_t i = 0; spread && i < kPreview; ++i)
+            spread = load<uint16_t>(atom.data()+6+2*i) == uint8_t(name[i]);
+          call.copyProperties = (spread || (call.argc == 3 && call.is("CopyDataProperties"))) &&
+              std::equal(atom.begin(), atom.end(), call.name.begin(), call.name.end());
+        }
+      }
     }
   }
   if (!(trace_.header.options & ObjectIds) && call.positional) literalArgs(e, f, call);

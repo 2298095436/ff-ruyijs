@@ -228,6 +228,13 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call) {
     access(ref, "read", receiver, *view, start, n);
     return finish("DataView.get", readBytes(flow, ref, *view, start, n, refs));
   }
+  if (view && elementWidth(owner) && call.is("join") && call.positional) {
+    refs.resize(1);
+    if (view->length() > 1 && call.argc) refs.push_back(call.args[0]);
+    if (view->bytes == unknownLength) return false;
+    access(ref, "read_range", receiver, *view, 0, view->bytes);
+    return finish("TypedArray.join", readBytes(flow, ref, *view, 0, view->bytes, refs));
+  }
   if (view && elementWidth(owner) && call.is("set")) {
     auto at = optionalIndex(call.argument(1), 0);
     uint64_t length = unknownLength;

@@ -323,6 +323,22 @@ class BytecodeTests(unittest.TestCase):
             ("let o={x:{y:b}};o.x.y=a;return JSON.stringify(o)", '{"x":{"y":42}}', [0]),
             ("let o={x:a};Object.defineProperty(o,'x',{value:b});return o.x", 42, [1]),
             ("let o={x:a};Object.assign(o,{x:b});return o.x", 42, [1]),
+            ("let o={x:a,y:b};return {...o}.y", 42, [1]),
+            ("let o={x:b};return JSON.stringify({x:a,...o})", '{"x":42}', [1]),
+            ("let o={x:a,y:b};let {x,...rest}=o;return JSON.stringify(rest)", '{"y":42}', [1]),
+            ("let o={x:a,y:b};let {['x']:z,...rest}=o;return rest.y", 42, [1]),
+            ("let o={x:a};Object.defineProperty(o,'y',{value:b});return JSON.stringify({...o})",
+             '{"x":42}', [0]),
+            ("return JSON.stringify({x:a,y:b},['y'])", '{"y":42}', [1]),
+            ("let k=['x'];k[0]='y';return JSON.stringify({x:a,y:b},k)", '{"y":42}', [1]),
+            ("return JSON.stringify({x:a,y:{x:a,z:b}},['y','z'])", '{"y":{"z":42}}', [1]),
+            ("return JSON.stringify([{x:a,y:b}],['y'])", '[{"y":42}]', [1]),
+            ("return JSON.stringify({x:a,y:b},[])", '{}', []),
+            ("let o={x:a};Object.defineProperty(o,'y',{value:b});return JSON.stringify(o,['y'])",
+             '{"y":42}', [1]),
+            ("return JSON.stringify(new Uint8Array([a,b]),[1])", '{"1":42}', [1]),
+            ("let v=new Uint8Array([a,b]);v[0]=b;return v.join('')", "4242", [1]),
+            ("return new Uint8Array([a,b]).subarray(1).join(a)", "42", [1]),
             ("let o={x:a};Object.defineProperty(o,'x',{writable:false});o.x=b;return o.x", 42, [0]),
             ("let o={x:a};Object.defineProperty(o,'x',{value:undefined});return JSON.stringify(o)",
              '{}', []),
@@ -366,6 +382,17 @@ class BytecodeTests(unittest.TestCase):
             graph = Analysis(Trace(path))
             args = [n.index for n in graph.nodes.values() if n.op == "Int8"][:2]
             self.assertEqual(graph.taint(sources=args)["reached"], [args[k] for k in sources], body)
+
+    def test_incomplete_property_list(self):
+        with self.record(OBJECT_IDS=1) as ctx:
+            ctx.eval("""
+                const k="this-key-is-too-long-for-a-complete-preview";
+                const obj={x:41,[k]:42};
+                JSON.stringify(obj,[k])
+            """, filename=ROOT)
+        graph = Analysis(Trace(self.path))
+        summary, = [r for r in graph.nodes.values() if r.summary == "JSON.stringify"]
+        self.assertEqual(summary.opaque, "native_gap")
 
     def test_arguments_and_rest(self):
         cases = [

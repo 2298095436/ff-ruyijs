@@ -296,6 +296,13 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
                         "DelProp", "StrictDelProp", "DelElem", "StrictDelElem"})) {
     auto field = property(e, num, atom);
     if (className(e.inputs) == "Arguments") f.argumentsModified = true;
+    if (!field.object && identity(e.inputs)) {
+      // A missing or truncated key cannot prove the object is complete.
+      // A dynamic key may also have overwritten a previously observed key.
+      auto& fields = flow.properties[identity(e.inputs)];
+      if (op.find("Elem") != string::npos && op != "InitElemArray") fields = {};
+      fields.own = false;
+    }
     if (field.object) {
       mutation = {op.find("Del") == string::npos ? Mutation::Write : Mutation::Delete,
                   std::move(field), 0};

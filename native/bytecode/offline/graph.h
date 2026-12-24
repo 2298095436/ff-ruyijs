@@ -217,6 +217,11 @@ struct Observations {
   }
 };
 
+struct PropertyList {
+  std::set<string> names;
+  bool complete = true;
+};
+
 struct Boundary {
   Ref node = 0;
   Data name, receiver, actuals;
@@ -226,7 +231,7 @@ struct Boundary {
   ExpandedArguments expanded;
   Observations inputs;
   bool constructing = false, forwarded = false, invoked = false, positional = false;
-  bool applyLength = false;
+  bool applyLength = false, copyProperties = false;
 
   bool is(string_view label) const { return named(name, label); }
   Bytes argument(size_t i) const {
@@ -276,7 +281,8 @@ struct Flow {
   std::map<std::pair<uint64_t, uint32_t>, Ref> bindings;
   std::unordered_map<uint64_t, Fields> properties;
   template<class ReadView>
-  bool collect(Observations& inputs, uint64_t id, bool arrayOnly, ReadView readView) const {
+  bool collect(Observations& inputs, uint64_t id, bool arrayOnly,
+               const PropertyList* filter, ReadView readView) const {
     bool known = true;
     std::vector<uint64_t> pending{id};
     std::unordered_set<uint64_t> seen;
@@ -300,6 +306,9 @@ struct Flow {
           auto index = indexKey(key);
           if (index >= fields.length) return;
           ++count;
+        } else if (filter) {
+          // A JSON property list includes specified non-enumerable fields.
+          if (filter->complete && !filter->names.contains(key)) return;
         } else if (!fields.enumerable(key)) return;
         if (ref && inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
         if (child) pending.push_back(child);
@@ -426,17 +435,28 @@ class Graph : public All {
   void nativeEnd(const Event&, Flow&, Activation&);
   bool summarize(const Event&, Flow&, Boundary&);
   bool array(const Event&, Flow&, Boundary&);
-  bool collect(Flow& flow, Ref node, Observations& inputs, uint64_t object, bool join) {
-    return flow.collect(inputs, object, join, [&](uint64_t, const View& v) {
-      if (v.bytes == unknownLength) return false;
+  bool collect(Flow& flow, Ref node, Observations& inputs, uint64_t object, bool join,
+               const PropertyList* filter = nullptr) {
+    return flow.collect(inputs, object, join, filter, [&](uint64_t, const View& v) {
       observedStores_[node].push_back(v.store);
       Refs refs;
-      bool known = readBytes(flow, node, v, 0, v.bytes, refs);
+      bool known = true;
+      if (filter && filter->complete) {
+        for (auto& key : filter->names) {
+          auto i = indexKey(key);
+          if (i < v.length() && v.covers(i * v.width, v.width) &&
+              !readBytes(flow, node, v, i * v.width, v.width, refs)) known = false;
+        }
+      } else {
+        if (v.bytes == unknownLength) return false;
+        known = readBytes(flow, node, v, 0, v.bytes, refs);
+      }
       for (auto ref : refs)
         if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
       return known;
     });
   }
+  void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
   bool binary(const Event&, Flow&, Boundary&);
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
