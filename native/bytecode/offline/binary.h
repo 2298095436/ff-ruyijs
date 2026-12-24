@@ -151,9 +151,11 @@ inline bool Graph::binary(const Event& e, Flow& flow, Boundary& call, uint64_t i
       if (!available(range.writer)) continue;
       if (it != arraySources_.end() && it->second.contains(range.first)) {
         auto& arg = it->second.at(range.first);
+        bool cut = false;
         if (!arg.bytes->read(arg.offset, 1, [&](uint64_t, uint64_t, Ref r) {
               refs.push_back(r);
-            })) known = false;
+            }, &cut))
+          elementGap = withGap(elementGap, cut ? Unknown::WindowInput : Unknown::NativeGap);
       } else refs.push_back(range.writer);
     }
     return known && copy.ranges.size() == length;

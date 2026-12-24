@@ -738,10 +738,11 @@ class Graph : public All {
       return known;
     }, [&](const ArgumentRange& arg) {
       Refs refs;
-      bool known = argumentBytes(node, *arg.bytes, arg.offset, 1, refs, false);
+      auto gap = argumentBytes(node, *arg.bytes, arg.offset, 1, refs, false);
+      if (gap == Unknown::WindowInput) inputs.cut = true;
       for (auto ref : refs)
         if (inputs.seen.insert(ref).second) inputs.writes.push_back(ref);
-      return known;
+      return gap == Unknown::None;
     });
   }
   void propertyList(const Flow&, uint64_t, PropertyList&, Observations&) const;
@@ -750,8 +751,8 @@ class Graph : public All {
   std::pair<Ref, Ref> concatOperands(const Walk&, Ref) const;
   bool charRun(Walk&, Ref) const;
   bool selectBytes(Walk&, const Refs&) const;
-  bool argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
-                     size_t count, Refs& inputs, bool singleAccess = true) {
+  Unknown argumentBytes(Ref node, const ArgumentBytes& data, size_t first,
+                        size_t count, Refs& inputs, bool singleAccess = true) {
     auto& v = data.view;
     if (singleAccess)
       access(node, count == 1 ? "read" : "read_range", data.object, v,
@@ -760,10 +761,12 @@ class Graph : public All {
       auto& stores = observedStores_[node];
       if (stores.empty() || stores.back() != v.store) stores.push_back(v.store);
     }
-    return data.read(first, count, [&](uint64_t begin, uint64_t end, Ref writer) {
+    bool cut = false;
+    bool complete = data.read(first, count, [&](uint64_t begin, uint64_t end, Ref writer) {
       if (inputs.empty() || inputs.back() != writer) inputs.push_back(writer);
       if (transfers_.contains(writer)) reads_[node].push_back({begin, end, writer});
-    });
+    }, &cut);
+    return cut ? Unknown::WindowInput : complete ? Unknown::None : Unknown::NativeGap;
   }
   bool readBytes(Flow& flow, Ref node, const View& v, uint64_t start, uint64_t count,
                  Refs& inputs) {
@@ -784,7 +787,80 @@ class Graph : public All {
     require(ref, "missing forwarded event");
     return ref;
   }
-  void applyCut(Activation& f, const Stream& s, uint32_t frame) const {
+  void noteArguments(Stream& s, uint32_t id, uint64_t start, bool retain,
+                     Ref receiver, Edges args, const ExpandedArguments& expanded) const {
+    auto note = [&](uint32_t slot, Ref ref) {
+      if (!available(ref)) return;
+      auto event = nodes_[ref].index;
+      if (event < start || retain)
+        s.cutArguments[id].push_back({slot, event < start ? 0 : event});
+    };
+    auto typed = [&](uint32_t slot, ArgumentRange range, uint32_t count) {
+      auto& data = *range.bytes;
+      auto& v = data.view;
+      auto offset = v.offset + range.offset * v.width;
+      auto& stores = flows_.at(s.id).memory.stores;
+      auto store = stores.find(v.store);
+      Stream::TypedArguments group{slot, count, v.width, data.object, v.store,
+          store == stores.end() ? 0 : store->second.buffer, offset, {}};
+      data.read(range.offset, count, [&](uint64_t first, uint64_t last, Ref writer) {
+        auto event = nodes_[writer].index;
+        group.sources.push_back({uint32_t(first - offset), uint32_t(last - offset),
+                                 event < start ? 0 : event});
+      });
+      if (!group.sources.empty()) s.typedArguments[id].push_back(std::move(group));
+    };
+    if (expanded.receiver) typed(receiverSlot, expanded.receiver, 1);
+    else note(receiverSlot, receiver);
+    for (size_t i = 0; i < args.size();) {
+      auto range = expanded.at(i);
+      if (!range) {
+        note(i, args[i]);
+        ++i;
+        continue;
+      }
+      size_t end = expanded.direct ? args.size() : i + 1;
+      while (end < args.size()) {
+        auto next = expanded.at(end);
+        if (next.bytes != range.bytes || next.offset != range.offset + end - i) break;
+        ++end;
+      }
+      typed(i, range, end - i);
+      i = end;
+    }
+  }
+  void restoreTyped(const Stream& s, uint32_t id, uint32_t argc, Ref& receiver,
+                    Refs& args, ExpandedArguments& expanded) {
+    auto it = s.typedArguments.find(id);
+    if (it == s.typedArguments.end()) return;
+    require(argc <= (1u << 20), "excessive typed argument count");
+    args.resize(argc);
+    for (auto& group : it->second) {
+      auto slot = group.slot;
+      bool self = slot == receiverSlot;
+      require(self ? group.count == 1 : slot < argc && group.count <= argc - slot,
+              "typed argument outside call");
+      auto size = uint64_t(group.width) * group.count;
+      View view{group.store, group.offset, size, group.width, true};
+      auto data = std::make_shared<ArgumentBytes>(ArgumentBytes{group.object, view, {}});
+      if (group.buffer) buffers_[{s.id, group.store}] = group.buffer;
+      // Keep a live representative for materialized arguments. The byte
+      // snapshot, not that single reference, determines the actual edges.
+      for (auto [first, last, event] : group.sources) {
+        auto ref = event ? sourceRef(event) : 0;
+        data->ranges.push_back({group.offset + first, group.offset + last, ref});
+        for (auto k = first / group.width; k <= (last - 1) / group.width; ++k) {
+          auto& current = self ? receiver : args[slot + k];
+          if (ref || !available(current)) current = ref ? ref : outside;
+        }
+      }
+      if (self) expanded.receiver = {data, 0};
+      else if (!slot && group.count == argc) expanded.direct = data;
+      else for (uint32_t k = 0; k < group.count; ++k) expanded.set(slot + k, {data, k});
+    }
+  }
+  void applyCut(Activation& f, const Stream& s, uint32_t frame) {
+    restoreTyped(s, frame, f.argc, f.receiver, f.args, f.expanded);
     auto it = s.cutArguments.find(frame);
     if (it == s.cutArguments.end()) return;
     for (auto [slot, event] : it->second) {
@@ -815,16 +891,7 @@ class Graph : public All {
     for (size_t i = entering ? frames.size()-1 : 0; i < frames.size(); ++i) {
       auto& f = frames[i];
       if (!f.forwarded && !f.spread && f.gap != Unknown::NativeGap) continue;
-      auto id = s.frames[i].id;
-      auto note = [&](Ref r, uint32_t slot, bool expanded) {
-        if (!available(r)) return;
-        auto event = nodes_[r].index;
-        if (event < start) s.cutArguments[id].push_back({slot, 0});
-        else if (entering && !expanded) s.cutArguments[id].push_back({slot, event});
-      };
-      note(f.receiver, receiverSlot, bool(f.expanded.receiver));
-      for (size_t k = 0; k < f.args.size(); ++k)
-        note(f.args[k], k, bool(f.expanded.at(k)));
+      noteArguments(s, s.frames[i].id, start, entering, f.receiver, f.args, f.expanded);
     }
   }
   // JS frames and native invocations share the stream's monotone id space.
@@ -833,14 +900,8 @@ class Graph : public All {
     auto& f = flows_.at(s.id).frames.back();
     auto& call = f.natives.back();
     if (!call.positional || call.argc > (1u << 20)) return;
-    auto note = [&](Ref r, uint32_t slot, bool expanded) {
-      if (!available(r)) return;
-      auto event = nodes_[r].index;
-      if (event < start || (!expanded && (f.natives.size() > 1 || f.spreadArray)))
-        s.cutArguments[s.natives.back().id].push_back({slot, event < start ? 0 : event});
-    };
-    note(call.thisArg, receiverSlot, bool(call.expanded.receiver));
-    for (size_t i = 0; i < call.args.size(); ++i) note(call.args[i], i, bool(call.expanded.at(i)));
+    noteArguments(s, s.natives.back().id, start, f.natives.size() > 1 || f.spreadArray,
+                  call.thisArg, call.args, call.expanded);
   }
   Edges deps(const Node& n) const { return Edges(edges_).subspan(n.first, n.count); }
   Bytes valuesOf(const Node& n, Bytes* name = nullptr) const {

@@ -141,13 +141,19 @@ struct ArgumentBytes {
     return data;
   }
   template<class Visit>
-  bool read(uint64_t index, uint64_t count, Visit visit) const {
+  bool read(uint64_t index, uint64_t count, Visit visit, bool* cut = nullptr) const {
     auto first = view.offset + index * view.width;
     auto last = first + count * view.width;
     auto it = std::lower_bound(ranges.begin(), ranges.end(), first,
         [](const ByteSource& range, uint64_t pos) { return range.last <= pos; });
     uint64_t covered = 0;
     for (; it != ranges.end() && it->first < last; ++it) {
+      // A zero writer in a restored snapshot is a proven pre-window
+      // write. Unrecorded bytes have no interval at all.
+      if (!it->writer) {
+        if (cut) *cut = true;
+        continue;
+      }
       auto begin = std::max(first, it->first), end = std::min(last, it->last);
       visit(begin, end, it->writer);
       covered += end - begin;

@@ -113,6 +113,15 @@ struct Stream {
   // belongs to the window, even if the argument container does not.
   struct ArgumentSource { uint32_t slot; uint64_t event; };
   std::map<uint32_t, std::vector<ArgumentSource>> cutArguments;
+  // Typed apply may span several writers per argument. Offsets in the
+  // writer list are relative to the first byte of this group of slots.
+  struct TypedArguments {
+    uint32_t slot, count, width;
+    uint64_t object, store, buffer, offset;
+    struct Source { uint32_t first, last; uint64_t event; };
+    std::vector<Source> sources;
+  };
+  std::map<uint32_t, std::vector<TypedArguments>> typedArguments;
   Args args{};
   bool closed = false;
   std::array<uint64_t, 5> counters{};

@@ -69,10 +69,14 @@ inline bool Graph::selectBytes(Walk& walk, const Refs& loads) const {
         if (args != arraySources_.end() && args->second.contains(it->first)) {
           auto& arg = args->second.at(it->first);
           allocation(nodes_[writer].stream, arg.bytes->view.store);
-          arg.bytes->read(arg.offset, 1, [&](uint64_t a, uint64_t b, Ref r) {
+          bool cut = false;
+          if (!arg.bytes->read(arg.offset, 1, [&](uint64_t a, uint64_t b, Ref r) {
             refs.push_back(r);
             if (transfers_.contains(r)) pending.push_back({a, b, r});
-          });
+          }, &cut)) {
+            auto& gap = walk.gaps.at(writer);
+            gap = withGap(gap, cut ? Unknown::WindowInput : Unknown::NativeGap);
+          }
           continue;
         }
         auto r = it->writer;

@@ -241,9 +241,10 @@ inline bool Graph::array(const Event& e, Flow& flow, Boundary& call) {
   Refs refs{call.thisArg};
   if (lengthWriter) refs.push_back(lengthWriter);
   if (ref && known) {
-    if (auto a = fields.argument(key))
-      known = argumentBytes(call.node, *a->bytes, a->offset, 1, refs);
-    else refs.push_back(ref);
+    if (auto a = fields.argument(key)) {
+      gap = argumentBytes(call.node, *a->bytes, a->offset, 1, refs);
+      known = gap == Unknown::None;
+    } else refs.push_back(ref);
   }
   if (length) {
     if (call.is("shift")) fields.shift(-1);
@@ -495,6 +496,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       }
     }
     bool known = target.partial.empty();
+    auto slotGap = Unknown::None;
     if (!elements.empty()) {
       auto& copy = transfers_[call.node];
       copy.context = std::count_if(call.args.begin(), call.args.end(), available);
@@ -506,9 +508,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         copy.ranges.push_back({i, i + 1, writer});
         if (auto it = ranges.find(i); it != ranges.end()) {
           auto& arg = it->second;
+          bool cut = false;
           if (!arg.bytes->read(arg.offset, 1, [&](uint64_t, uint64_t, Ref r) {
                 refs.push_back(r);
-              })) known = false;
+              }, &cut))
+            slotGap = withGap(slotGap, cut ? Unknown::WindowInput : Unknown::NativeGap);
         } else refs.push_back(writer);
       }
       if (!ranges.empty()) arraySources_[call.node] = std::move(ranges);
@@ -523,6 +527,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
     if (!view && known) refs.resize(1);
     summarized(call, call.copyProperties ? "CopyDataProperties" : "Object.assign", refs,
                known ? Unknown::None : Unknown::NativeGap);
+    if (slotGap != Unknown::None) {
+      auto& reason = nodes_[call.node].unknown;
+      transferBase_[call.node] = reason;
+      reason = withGap(reason, slotGap);
+    }
     return true;
   }
   bool unbound = tagged(call.receiver, Tag::Null) || tagged(call.receiver, Tag::Undefined);
@@ -566,7 +575,7 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
       return true;
     }
     Refs refs;
-    bool known = true;
+    auto gap = Unknown::None;
     for (size_t i = 0; i < call.argc;) {
       auto range = call.expanded.at(i);
       if (!range) {
@@ -579,11 +588,11 @@ inline bool Graph::summarize(const Event& e, Flow& flow, Boundary& call) {
         if (next.bytes != range.bytes || next.offset != range.offset + end - i) break;
         ++end;
       }
-      if (!argumentBytes(call.node, *range.bytes, range.offset, end - i, refs,
-                         !i && end == call.argc)) known = false;
+      gap = withGap(gap, argumentBytes(call.node, *range.bytes, range.offset, end - i, refs,
+                                       !i && end == call.argc));
       i = end;
     }
-    summarized(call, "String.fromCharCode", refs, known ? Unknown::None : Unknown::NativeGap);
+    summarized(call, "String.fromCharCode", refs, gap);
     return true;
   }
   if (call.is("stringify") && (className(call.receiver) == "JSON" || unbound) && call.argc &&
@@ -821,8 +830,10 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       }
     }
   }
-  auto cut = e.stream->cutArguments.find(e.stream->natives.back().id);
-  if (cut != e.stream->cutArguments.end() && call.argc <= (1u << 20)) {
+  auto invocation = e.stream->natives.back().id;
+  auto cut = e.stream->cutArguments.find(invocation);
+  if ((cut != e.stream->cutArguments.end() || e.stream->typedArguments.contains(invocation)) &&
+      call.argc <= (1u << 20)) {
     // The wrapper itself or its argument array may precede the window.
     // Never move later arguments into earlier missing positions.
     if (!call.positional) {
@@ -830,11 +841,14 @@ inline void Graph::native(const Event& e, Flow& flow, Activation& f) {
       call.args.resize(call.argc);
       if (outer && outer->invoked) outer->forwarded = true;
     }
-    for (auto [slot, event] : cut->second) {
-      if (slot == receiverSlot) {
-        if (!available(call.thisArg)) call.thisArg = sourceRef(event);
-      } else if (slot < call.args.size() && !available(call.args[slot]))
-        call.args[slot] = sourceRef(event);
+    restoreTyped(*e.stream, invocation, call.argc, call.thisArg, call.args, call.expanded);
+    if (cut != e.stream->cutArguments.end()) {
+      for (auto [slot, event] : cut->second) {
+        if (slot == receiverSlot) {
+          if (!available(call.thisArg)) call.thisArg = sourceRef(event);
+        } else if (slot < call.args.size() && !available(call.args[slot]))
+          call.args[slot] = sourceRef(event);
+      }
     }
   }
   if (!(trace_.header.options & ObjectIds) && call.positional) literalArgs(e, f, call);

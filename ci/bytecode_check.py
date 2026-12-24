@@ -742,6 +742,7 @@ class BytecodeTests(unittest.TestCase):
             "f.apply(40,[41,42].slice())",
             "Reflect.apply(f,40,[41,42])",
             "f.call(null,...[41,42])",
+            "f.apply(40,new Uint8Array([40,41,42]).slice(1))",
         )):
             path = self.directory / f"straddle-{i}.rbc"
             with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
@@ -765,6 +766,68 @@ class BytecodeTests(unittest.TestCase):
                     self.assertEqual(actual.opaque, "window input" if start > writer else "",
                                      (expr, start, actual))
                     self.assertEqual(actual.deps, () if start > writer else (writer,))
+
+    def test_split_typed_argument_window(self):
+        for i, expr in enumerate(("f.apply(null,wide)", "String.fromCharCode.apply(null,wide)",
+                                  "g.apply(null,wide)", "h.call.apply(h,wide)")):
+            path = self.directory / f"split-{i}.rbc"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""
+                    function f(x) { return x }
+                    function g(...r) { return r.pop() }
+                    function h() { 'use strict'; return this }
+                    const bytes=new Uint8Array(6), wide=new Uint16Array(bytes.buffer,2,1);
+                    bytes[1]=41; bytes[3]=42; bytes[2]=43;
+                """ + expr, filename=ROOT)
+            graph = Analysis(Trace(path))
+            writes = [n.index for n in graph.nodes.values() if n.op == "SetElem"]
+            self.assertEqual(len(writes), 3)
+            read, = [n for n in graph.nodes.values() if (n.memory or {}).get("kind") == "read"]
+            self.assertEqual(set(read.deps) & set(writes), set(writes[1:]))
+            idx = Index(path)
+            idx.build()
+            for start in (writes[1], writes[2], writes[2] + 1):
+                window = self.directory / f"split-{i}-{start}.rbw"
+                idx.extract(window, first=start)
+                for trace in (idx.trace(first=start), Trace(window)):
+                    part = Analysis(trace)
+                    node = part.nodes[read.index]
+                    live = [w for w in writes[1:] if w >= start]
+                    self.assertEqual([w for w in node.deps if w in writes], live[::-1], (expr, start))
+                    self.assertEqual(node.opaque, "window input" if len(live) < 2 else "", (expr, start))
+                    self.assertEqual(part.taint(read.index, sources=live)["reached"], live)
+                    if live:
+                        self.assertEqual(node.memory, read.memory)
+
+    def test_project_split_typed_arguments(self):
+        for k, expr in enumerate(("new Uint16Array(r)[i]", "Object.assign(new Uint16Array(2),r)[i]",
+                                  "JSON.stringify({...r},[i])", "r.slice(i,i+1).join()")):
+            path = self.directory / f"typed-slots-{k}"
+            with self.subTest(expr=expr), self.record(path, OBJECT_IDS=1) as ctx:
+                ctx.eval("""
+                    function f(...r) {
+                        for (let i=0;i<2;i++) globalThis.out = """ + expr + """;
+                    }
+                    const bytes=new Uint8Array(4), wide=new Uint16Array(bytes.buffer);
+                    bytes[0]=41; bytes[1]=42; bytes[2]=43; bytes[3]=44;
+                    f.apply(null,wide)
+                """, filename=ROOT)
+            full = Analysis(Trace(path))
+            writes = [n.index for n in full.nodes.values() if n.op == "SetElem"]
+            sinks = [n.index for n in full.nodes.values() if n.op == "SetProp" and n.operand == "out"]
+            self.assertEqual((len(writes), len(sinks)), (4, 2))
+            idx = Index(path)
+            idx.build()
+            out = self.directory / f"typed-slots-{k}.rbw"
+            idx.extract(out, first=writes[1])
+            for trace in (idx.trace(first=writes[1]), Trace(out)):
+                part = Analysis(trace)
+                for i, sink in enumerate(sinks):
+                    t = part.taint(sink, sources=writes[1:])
+                    self.assertEqual(t["reached"], writes[2:] if i else writes[1:2], (expr, i))
+                    rows = list(part.slice(sink, stop_at=writes[1:]))
+                    self.assertEqual(any(r.get("unknown") == "window input" and r["id"] not in writes
+                                         for r in rows), not i, (expr, i, rows))
 
     def test_native_argument_window_evidence(self):
         for i, expr in enumerate(("String.fromCharCode(41,42)",

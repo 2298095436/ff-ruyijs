@@ -285,8 +285,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
       }
     }
     if (expanded) {
-      if (!argumentBytes(Ref(nodes_.size()), *expanded.bytes, expanded.offset, 1, inputs))
-        unknown = Unknown::NativeGap;
+      unknown = withGap(unknown, argumentBytes(Ref(nodes_.size()), *expanded.bytes,
+                                               expanded.offset, 1, inputs));
     } else if (available(producer)) inputs.assign(1, producer);
     else if (producer == outside)
       unknown = Unknown::WindowInput;
@@ -316,15 +316,14 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
     unknown = Unknown::Spread;
   } else if (op == "FunctionThis") {
     if (auto& range = f.expanded.receiver; range) {
-      if (!argumentBytes(Ref(nodes_.size()), *range.bytes, range.offset, 1, inputs))
-        unknown = Unknown::NativeGap;
+      unknown = argumentBytes(Ref(nodes_.size()), *range.bytes, range.offset, 1, inputs);
     } else if (available(f.receiver)) inputs.assign(1, f.receiver);
     else unknown = f.receiver == outside ? Unknown::WindowInput : f.gap;
   } else if (op == "GetActualArg") {
     auto arg = tagged(e.inputs, Tag::Int32) ? load<uint32_t>(e.inputs.data() + 1) : UINT32_MAX;
     if (auto range = f.expanded.at(arg); arg < f.args.size() && range) {
-      if (!argumentBytes(Ref(nodes_.size()), *range.bytes, range.offset, 1, inputs))
-        unknown = Unknown::NativeGap;
+      unknown = withGap(unknown, argumentBytes(Ref(nodes_.size()), *range.bytes,
+                                               range.offset, 1, inputs));
     } else if (arg < f.args.size() && available(f.args[arg])) inputs.push_back(f.args[arg]);
     else if ((arg < f.args.size() && f.args[arg] == outside) ||
              (arg < f.argc && f.slots.contains(arg | argumentSlot) &&
@@ -376,8 +375,8 @@ inline void Graph::op(const Event& e, Flow& flow, Activation& f) {
         mutation = {Mutation::LengthRead, std::move(key), 0};
         if (unknown == Unknown::None) unknown = Unknown::Heap;
       } else if (auto a = producer ? it->second.argument(key.key) : nullptr) {
-        if (!argumentBytes(Ref(nodes_.size()), *a->bytes, a->offset, 1, inputs))
-          unknown = Unknown::NativeGap;
+        unknown = withGap(unknown, argumentBytes(Ref(nodes_.size()), *a->bytes,
+                                                 a->offset, 1, inputs));
       } else {
         if (producer && it->second.entry(key.key)) mutation = {Mutation::EntryRead, key};
         if (producer) inputs.push_back(producer);
